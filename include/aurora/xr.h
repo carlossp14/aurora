@@ -180,6 +180,13 @@ void aurora_xr_set_room_light_held(bool vanilla);
  * On by default. Any thread. */
 void aurora_xr_set_passthrough(bool on);
 
+/* True once OpenXR was wanted (AURORA_XR) but could not start, or its
+ * session ended for good (the runtime stopped it, or the XR thread failed):
+ * from then on frames go to the window, which a headset may never show.
+ * Also true after aurora_shutdown. False before XR starts and while it
+ * runs. Any thread. */
+bool aurora_xr_failed(void);
+
 /* The host's graphics settings as the game runs, in place of their
  * AuroraConfig values (xrNoStageShadow, xrEyeScale), each from its next
  * frame. The stage's shadow; the eyes' resolution as a share of the

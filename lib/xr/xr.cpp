@@ -13289,6 +13289,8 @@ extern "C" void aurora_xr_set_eye_scale(float scale) {
 
 extern "C" bool aurora_xr_active(void) { return aurora::xr::active(); }
 
+extern "C" bool aurora_xr_failed(void) { return aurora::xr::g_phase == aurora::xr::Phase::Failed; }
+
 extern "C" void aurora_xr_heavy_effect(void) { aurora::xr::g_heavyHint = true; }
 
 extern "C" void aurora_xr_set_stage_top(float y) {
