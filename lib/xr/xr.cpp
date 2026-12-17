@@ -804,14 +804,16 @@ bool create_instance() {
   XR_TRY(xrEnumerateInstanceExtensionProperties(nullptr, 0, &n, nullptr));
   std::vector<XrExtensionProperties> props(n, {XR_TYPE_EXTENSION_PROPERTIES});
   XR_TRY(xrEnumerateInstanceExtensionProperties(nullptr, n, &n, props.data()));
-  // AURORA_XR_LOG_EXTENSIONS=1: every extension the runtime offers.
-  if (env_flag("AURORA_XR_LOG_EXTENSIONS", false)) {
+  // XR probe (lines starting "XR probe:", logged as each answer is known, so
+  // a new runtime's first log says what it offers): every extension the
+  // runtime offers. AURORA_XR_LOG_EXTENSIONS=0 leaves these lines out.
+  if (env_flag("AURORA_XR_LOG_EXTENSIONS", true)) {
     // In lines of 12: logcat cuts a long line short.
     std::string list;
     for (size_t i = 0; i < props.size(); ++i) {
       list += fmt::format("{}{} v{}", list.empty() ? "" : ", ", props[i].extensionName, props[i].extensionVersion);
       if ((i + 1) % 12 == 0 || i + 1 == props.size()) {
-        Log.info("OpenXR extensions offered: {}", list);
+        Log.info("XR probe: OpenXR extensions offered: {}", list);
         list.clear();
       }
     }
@@ -932,7 +934,8 @@ bool create_instance() {
 
   XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
   XR_TRY(xrGetInstanceProperties(B.instance, &ip));
-  Log.info("OpenXR runtime: {} {}.{}.{} (XR_FB_passthrough {})", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
+  Log.info("XR probe: OpenXR runtime: {} {}.{}.{} (XR_FB_passthrough {})", ip.runtimeName,
+           XR_VERSION_MAJOR(ip.runtimeVersion),
            XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion),
            B.hasPassthroughExt ? "available" : "absent");
 
@@ -993,12 +996,58 @@ bool create_instance() {
                  depth.supportsHandRemoval ? "supported" : "unsupported");
 #endif
     }
-    Log.info("System {}: at most {} composition layers a frame; environment raycast {}, local floor {}, "
-             "passthrough colour LUTs {}",
-             sp.systemName, B.maxLayers,
+    Log.info("XR probe: System {} (vendor {:#x}): at most {} composition layers a frame, swapchain images up to "
+             "{}x{}; environment raycast {}, local floor {}, passthrough colour LUTs {}",
+             sp.systemName, sp.vendorId, B.maxLayers, sp.graphicsProperties.maxSwapchainImageWidth,
+             sp.graphicsProperties.maxSwapchainImageHeight,
              B.envRaycast ? "available" : B.hasEnvRaycastExt ? "offered but unsupported" : "not offered",
              B.hasLocalFloorExt ? "available" : "not offered",
              B.maxLutResolution > 0 ? fmt::format("up to {}^3", B.maxLutResolution) : std::string{"unavailable"});
+  }
+  {
+    // XR probe: the view configurations, the stereo one's sizes per eye
+    // (size_stereo_stream picks from them), and whether the system tracks
+    // hands at all.
+    uint32_t nv = 0;
+    std::vector<XrViewConfigurationType> types;
+    if (XR_SUCCEEDED(xrEnumerateViewConfigurations(B.instance, B.systemId, 0, &nv, nullptr)) && nv > 0) {
+      types.resize(nv);
+      if (XR_FAILED(xrEnumerateViewConfigurations(B.instance, B.systemId, nv, &nv, types.data())))
+        nv = 0;
+      types.resize(nv);
+    }
+    std::string list;
+    for (XrViewConfigurationType t : types)
+      list += fmt::format("{}{}", list.empty() ? "" : ", ",
+                          t == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO ? std::string{"primary stereo"}
+                          : t == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_MONO ? std::string{"primary mono"}
+                                                                         : fmt::format("{}", static_cast<int>(t)));
+    std::string eyes;
+    nv = 0;
+    if (XR_SUCCEEDED(xrEnumerateViewConfigurationViews(B.instance, B.systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                       0, &nv, nullptr)) &&
+        nv > 0) {
+      std::vector<XrViewConfigurationView> views(nv, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+      if (XR_SUCCEEDED(xrEnumerateViewConfigurationViews(B.instance, B.systemId,
+                                                         XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, nv, &nv,
+                                                         views.data())))
+        for (uint32_t i = 0; i < nv; ++i)
+          eyes += fmt::format("{}{}x{} (max {}x{}, {} samples, max {})", eyes.empty() ? "" : "; ",
+                              views[i].recommendedImageRectWidth, views[i].recommendedImageRectHeight,
+                              views[i].maxImageRectWidth, views[i].maxImageRectHeight,
+                              views[i].recommendedSwapchainSampleCount, views[i].maxSwapchainSampleCount);
+    }
+    std::string hands = "XR_EXT_hand_tracking not offered or off (AURORA_XR_HANDS=0)";
+    if (B.hasHandTrackingExt) {
+      XrSystemHandTrackingPropertiesEXT ht{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+      XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+      sp.next = &ht;
+      hands = XR_FAILED(xrGetSystemProperties(B.instance, B.systemId, &sp)) ? "unknown (system properties failed)"
+              : ht.supportsHandTracking                                      ? "supported by the system"
+                                                                             : "not supported by the system";
+    }
+    Log.info("XR probe: view configurations: {}; stereo views recommended (per eye): {}; hand tracking {}",
+             list.empty() ? "none listed" : list, eyes.empty() ? "none" : eyes, hands);
   }
   if (B.hasSpaceWarpExt) {
     XrSystemSpaceWarpPropertiesFB sw{XR_TYPE_SYSTEM_SPACE_WARP_PROPERTIES_FB};
@@ -1225,8 +1274,43 @@ bool density_supported(PFN_vkGetInstanceProcAddr getProcAddr, VkPhysicalDevice p
   return true;
 }
 
+// The queues Dawn's graphics family has (hook_create_device; 0: not known),
+// for adopt_dawn_device's error.
+uint32_t g_familyQueues = 0;
+
+// XR probe: the queue families Dawn asks for, and how many queues each has.
+// One device, two queues of one family: Dawn submits on queue 0, and the
+// runtime (the graphics binding) and the XR thread on queue 1, which the
+// Dawn fork creates as its extra queue (prepare_device). A family with a
+// single queue can't give both.
+void log_device_queues(VkPhysicalDevice phys, const VkDeviceCreateInfo& info) {
+  uint32_t n = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(phys, &n, nullptr);
+  std::vector<VkQueueFamilyProperties> families(n);
+  vkGetPhysicalDeviceQueueFamilyProperties(phys, &n, families.data());
+  families.resize(n);
+  for (uint32_t i = 0; i < info.queueCreateInfoCount; ++i) {
+    const VkDeviceQueueCreateInfo& q = info.pQueueCreateInfos[i];
+    if (q.queueFamilyIndex >= families.size())
+      continue;
+    const VkQueueFamilyProperties& f = families[q.queueFamilyIndex];
+    const bool graphics = (f.queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+    Log.info("XR probe: Vulkan queue family {}{}: {} queue(s), Dawn's device asks for {}", q.queueFamilyIndex,
+             graphics ? " (graphics)" : "", f.queueCount, q.queueCount);
+    if (!graphics)
+      continue;
+    g_familyQueues = f.queueCount;
+    if (f.queueCount < 2)
+      Log.error("Vulkan queue family {} has {} queue(s), and XR needs 2: Dawn submits on queue 0 and the OpenXR "
+                "runtime takes queue 1 (XrGraphicsBindingVulkan2KHR::queueIndex). Creating the device or starting "
+                "XR will fail: this GPU needs a single-queue mode, which isn't written yet",
+                q.queueFamilyIndex, f.queueCount);
+  }
+}
+
 VkResult hook_create_device(void*, PFN_vkGetInstanceProcAddr getProcAddr, VkPhysicalDevice phys,
                             const VkDeviceCreateInfo* info, VkDevice* out) {
+  log_device_queues(phys, *info);
   // Foveation: VK_EXT_fragment_density_map on Dawn's device as well.
   auto& fd = g_density;
   fd.level = std::clamp(
@@ -1265,7 +1349,11 @@ VkResult hook_create_device(void*, PFN_vkGetInstanceProcAddr getProcAddr, VkPhys
 // begin_frame from dawn::native::vulkan::GetDeviceVkHandles).
 bool adopt_dawn_device() {
   if (!B.dev || !B.queue) {
-    Log.error("Dawn's device has no spare queue for the OpenXR runtime");
+    Log.error("Dawn's device has no spare queue for the OpenXR runtime ({}): XR needs queue 1 of Dawn's queue "
+              "family {} (Dawn submits on queue 0)",
+              g_familyQueues > 0 ? fmt::format("the family has {} queue(s)", g_familyQueues)
+                                 : std::string{"its queue count unknown"},
+              B.queueFamily);
     return false;
   }
   vkGetPhysicalDeviceMemoryProperties(B.phys, &B.memProps);
@@ -1850,6 +1938,12 @@ bool create_session() {
   XR_TRY(xrEnumerateSwapchainFormats(B.session, 0, &n, nullptr));
   std::vector<int64_t> fmts(n);
   XR_TRY(xrEnumerateSwapchainFormats(B.session, n, &n, fmts.data()));
+  {
+    std::string list;
+    for (int64_t f : fmts)
+      list += fmt::format("{}{}", list.empty() ? "" : ", ", f);
+    Log.info("XR probe: swapchain formats offered (VkFormat, the runtime's preference first): {}", list);
+  }
   for (int64_t want : {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM}) {
     if (std::find(fmts.begin(), fmts.end(), want) != fmts.end()) {
       B.swapFormat = want;
@@ -3248,8 +3342,11 @@ void request_performance_levels() {
 }
 
 void request_refresh_rate() {
-  if (!B.enumerateRefreshRates || !B.requestRefreshRate)
+  if (!B.enumerateRefreshRates || !B.requestRefreshRate) {
+    Log.info("XR probe: display refresh rates: XR_FB_display_refresh_rate {}; the rate comes from xrWaitFrame",
+             B.hasRefreshRateExt ? "offered without its functions" : "not offered");
     return;
+  }
   uint32_t n = 0;
   if (XR_FAILED(B.enumerateRefreshRates(B.session, 0, &n, nullptr)) || n == 0)
     return;
@@ -3270,9 +3367,9 @@ void request_refresh_rate() {
   else if (offered(120.f))
     pick = 120.f;
   if (pick > 0.f && XR_SUCCEEDED(B.requestRefreshRate(B.session, pick)))
-    Log.info("Display refresh rates offered: {}; requested {:.0f} Hz", list, pick);
+    Log.info("XR probe: Display refresh rates offered: {}; requested {:.0f} Hz", list, pick);
   else
-    Log.info("Display refresh rates offered: {}; keeping the default", list);
+    Log.info("XR probe: Display refresh rates offered: {}; keeping the default", list);
 }
 
 // Recompute how many display frames each game frame gets from the current
@@ -10089,6 +10186,29 @@ void log_slots(const char* why) {
   Log.info("Images {} (display frame {}, latency {}):{}", why, B.displayFrame, g_present.latency, out);
 }
 
+// XR probe: the interaction profile the runtime made current for each hand
+// (XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED): which of create_input's
+// suggestions it took.
+void log_interaction_profiles() {
+  if (!B.actionSet)
+    return;
+  std::string out;
+  for (const char* user : {"/user/hand/left", "/user/hand/right"}) {
+    XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
+    std::string name = "none";
+    if (XR_FAILED(xrGetCurrentInteractionProfile(B.session, path(user), &st))) {
+      name = "unknown";
+    } else if (st.interactionProfile != XR_NULL_PATH) {
+      char buf[XR_MAX_PATH_LENGTH];
+      uint32_t len = 0;
+      if (XR_SUCCEEDED(xrPathToString(B.instance, st.interactionProfile, sizeof buf, &len, buf)))
+        name = buf;
+    }
+    out += fmt::format("{}{} {}", out.empty() ? "" : ", ", user, name);
+  }
+  Log.info("XR probe: interaction profiles: {}", out);
+}
+
 // Returns false when the thread should exit.
 bool poll_events() {
   XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
@@ -10142,6 +10262,8 @@ bool poll_events() {
       // the stage spot's anchor
     } else if (ev.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
       update_pacing();
+    } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+      log_interaction_profiles();
     } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
       return false;
 #ifdef XR_META_boundary_visibility
