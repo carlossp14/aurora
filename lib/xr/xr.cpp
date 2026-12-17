@@ -3287,11 +3287,11 @@ void update_pacing() {
     B.getRefreshRate(B.session, &rate);
   g_refreshHz = rate;
   // SpaceWarp: the loop runs at what xrWaitFrame paces it to, and the game
-  // ticks on that.
+  // ticks on that. Without XR_FB_display_refresh_rate (e.g. Android XR) the
+  // display's rate is known only from there too; until the first
+  // xrWaitFrame it's 0, and the game keeps its own timer.
   if (g_loopPeriodNs > 0)
     rate = static_cast<float>(1e9 / static_cast<double>(g_loopPeriodNs));
-  if (rate <= 0.f && !B.getRefreshRate)
-    rate = 60.f; // no extension (e.g. some runtimes): assume a 60 Hz display
   g_displayHz = rate;
   const float ratio = rate / 60.f;
   const int per = std::abs(ratio - std::round(ratio)) < 0.02f ? static_cast<int>(std::round(ratio)) : 0;
@@ -9511,25 +9511,36 @@ bool render_xr_frame() {
   }
   // Application SpaceWarp halves the loop's rate while it's active (frames
   // with SpaceWarp info): pace the game on the loop, not the display.
-  if (B.appSw && fs.predictedDisplayPeriod > 0) {
+  // Without XR_FB_display_refresh_rate the display's period is known only
+  // from here: the game locks to it only at a multiple of 60 Hz.
+  if ((B.appSw || !B.getRefreshRate) && fs.predictedDisplayPeriod > 0) {
     const int64_t period = fs.predictedDisplayPeriod;
+    const bool known = g_loopPeriodNs > 0 || g_displayHz.load() > 0.f;
     const int64_t current = g_loopPeriodNs > 0 ? g_loopPeriodNs
                                                : static_cast<int64_t>(1e9 / std::max(g_displayHz.load(), 1.f));
     if (std::llabs(period - current) * 10 > current) {
       g_loopPeriodNs = period;
       update_pacing();
       // Latency counts loop frames: keep its time (rounded up, within the
-      // cap) and start its samples and bans over in the new unit.
+      // cap) and start its samples and bans over in the new unit. (A first
+      // period, with no rate before it, has no time to keep.)
       auto& p = g_present;
-      if (p.forced < 0 && p.latency > 0)
+      if (p.forced < 0 && p.latency > 0 && (B.appSw || known))
         p.latency = std::min(static_cast<int>((p.latency * current + period - 1) / period), latency_cap());
       p.count = p.next = 0;
       p.sinceUpdate = p.steadyLower = 0;
       p.lateLatency = -1;
       p.bannedUntilNs = {};
       p.bans = {};
-      Log.info("XR loop period {:.2f} ms: SpaceWarp {}", period / 1e6,
-               g_displayHz.load() < 100.f ? "active" : "idle");
+      if (B.appSw)
+        Log.info("XR loop period {:.2f} ms: SpaceWarp {}", period / 1e6,
+                 g_displayHz.load() < 100.f ? "active" : "idle");
+      else
+        Log.info("XR probe: display period {:.2f} ms ({:.1f} Hz) from xrWaitFrame (no XR_FB_display_refresh_rate): {}",
+                 period / 1e6, g_displayHz.load(),
+                 g_displayPerGameFrame > 0
+                     ? fmt::format("game paced to every {} display frame(s)", g_displayPerGameFrame.load())
+                     : std::string{"not a multiple of 60 Hz, game keeps its own timer"});
     }
   }
   B.loopWaitNs = monotonic_ns();
