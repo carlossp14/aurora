@@ -616,6 +616,10 @@ struct Bridge {
   std::array<float, 2> stickY{}; // each controller's raw thumbstick Y (left: control stick, right: C-stick)
   // Hand tracking (XR_EXT_hand_tracking): pinches grab the arena too.
   bool hasHandTrackingExt = false;
+  // XR_EXT_hand_interaction: the runtime's own aim and pinch for bare hands
+  // (create_input). Off where XR_FB_passthrough is (Quest, as before);
+  // AURORA_XR_HAND_INTERACTION=0/1 decides instead.
+  bool hasHandInteractionExt = false;
   PFN_xrCreateHandTrackerEXT createHandTracker = nullptr;
   PFN_xrDestroyHandTrackerEXT destroyHandTracker = nullptr;
   PFN_xrLocateHandJointsEXT locateHandJoints = nullptr;
@@ -829,6 +833,9 @@ bool create_instance() {
     B.hasPerfMetricsExt |= !std::strcmp(p.extensionName, XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
 #endif
     B.hasHandTrackingExt |= !std::strcmp(p.extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+#ifdef XR_EXT_hand_interaction
+    B.hasHandInteractionExt |= !std::strcmp(p.extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+#endif
     B.hasSpaceWarpExt |= !std::strcmp(p.extensionName, XR_FB_SPACE_WARP_EXTENSION_NAME);
 #ifdef XR_META_boundary_visibility
     B.hasBoundaryVisibilityExt |= !std::strcmp(p.extensionName, XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME);
@@ -871,6 +878,14 @@ bool create_instance() {
   B.hasHandTrackingExt &= env_flag("AURORA_XR_HANDS", true);
   if (B.hasHandTrackingExt)
     exts.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+#ifdef XR_EXT_hand_interaction
+  // The hands' own interaction profile (create_input); not with
+  // XR_FB_passthrough, so Quest's runtime keeps reporting bare hands as it
+  // did (simple_controller).
+  B.hasHandInteractionExt &= env_flag("AURORA_XR_HAND_INTERACTION", !B.hasPassthroughExt);
+  if (B.hasHandInteractionExt)
+    exts.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+#endif
 #ifdef XR_META_boundary_visibility
   // AURORA_XR_BOUNDARY=1 keeps the Guardian boundary in mixed reality.
   B.hasBoundaryVisibilityExt &= !env_flag("AURORA_XR_BOUNDARY", false);
@@ -2168,6 +2183,20 @@ bool create_input() {
                                                              {B.grab[0], "/user/hand/left/input/select/click"},
                                                              {B.grab[1], "/user/hand/right/input/select/click"},
                                                          });
+  // Bare hands as the runtime itself reads them (XR_EXT_hand_interaction):
+  // the same pointing and pinch-to-grab, for a hand the joints don't give
+  // (locate_hands prefers XR_EXT_hand_tracking's joints, which pinch, click
+  // and go Back themselves). The pinch isn't bound to the triggers, which
+  // are the pad's L and R, nor the grasp to the grips, which are Z.
+  bool handInteraction = false;
+  if (B.hasHandInteractionExt)
+    handInteraction = suggest("/interaction_profiles/ext/hand_interaction_ext",
+                              {
+                                  {B.aim[0], "/user/hand/left/input/aim/pose"},
+                                  {B.aim[1], "/user/hand/right/input/aim/pose"},
+                                  {B.grab[0], "/user/hand/left/input/pinch_ext/value"},
+                                  {B.grab[1], "/user/hand/right/input/pinch_ext/value"},
+                              });
   XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
   attach.countActionSets = 1;
   attach.actionSets = &B.actionSet;
@@ -2178,7 +2207,8 @@ bool create_input() {
     asci.poseInActionSpace.orientation.w = 1.f;
     XR_TRY(xrCreateActionSpace(B.session, &asci, &B.aimSpace[h]));
   }
-  Log.info("Controller input ready ({})", touch ? "Touch controller bindings" : "simple controller only");
+  Log.info("Controller input ready ({}{})", touch ? "Touch controller bindings" : "simple controller only",
+           handInteraction ? ", hand interaction" : "");
   return true;
 }
 
@@ -2190,16 +2220,50 @@ bool create_hand_trackers() {
   XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
   sp.next = &ht;
   XR_TRY(xrGetSystemProperties(B.instance, B.systemId, &sp));
-  if (!ht.supportsHandTracking)
+  // Android XR gates hand tracking behind the android.permission.HAND_TRACKING
+  // runtime permission, which the app asks for: denied, there are no hands
+  // and no lasers, so say so once rather than going without them silently.
+  if (!ht.supportsHandTracking) {
+    Log.warn("Hand tracking unavailable: permission? (the system reports no hand tracking)");
     return false;
+  }
   for (int h = 0; h < 2; ++h) {
     XrHandTrackerCreateInfoEXT ci{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
     ci.hand = h == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
     ci.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
-    XR_TRY(B.createHandTracker(B.session, &ci, &B.handTrackers[h]));
+    if (const XrResult r = B.createHandTracker(B.session, &ci, &B.handTrackers[h]); XR_FAILED(r)) {
+      char name[XR_MAX_RESULT_STRING_SIZE] = {};
+      if (XR_FAILED(xrResultToString(B.instance, r, name)))
+        name[0] = '\0';
+      Log.warn("Hand tracking unavailable: permission? (xrCreateHandTrackerEXT for the {} hand failed: {} {})",
+               h == 0 ? "left" : "right", name, static_cast<int>(r));
+      return false;
+    }
   }
   Log.info("Hand tracking ready");
   return true;
+}
+
+// A hand tracker that never sees a hand: the permission may have been denied
+// in a way the runtime reports only as no hands (logged once, after 30 s in
+// focus with neither a tracked hand nor a pointer from a controller).
+void note_hands_seen(bool tracked, bool pointer) {
+  static std::chrono::steady_clock::time_point since{};
+  static bool done = false;
+  if (done || !B.handTrackers[0] || !B.focused)
+    return;
+  const auto now = std::chrono::steady_clock::now();
+  if (tracked || pointer) {
+    done = true;
+    if (tracked)
+      Log.info("Hand tracking: first hand seen");
+  } else if (since == std::chrono::steady_clock::time_point{}) {
+    since = now;
+  } else if (now - since > std::chrono::seconds(30)) {
+    done = true;
+    Log.warn("Hand tracking unavailable: permission? (no hand seen in 30 s in focus; or the hands were never "
+             "raised)");
+  }
 }
 
 bool action_bool(XrAction a) {
@@ -3866,6 +3930,7 @@ void locate_hands(XrTime time) {
     if (hand.tracked || !hand.valid)
       hand.sel = false;
   }
+  note_hands_seen(G.hands[0].tracked || G.hands[1].tracked, G.hands[0].valid || G.hands[1].valid);
 }
 
 void end_grab() {
