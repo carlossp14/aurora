@@ -2251,18 +2251,26 @@ bool create_hand_trackers() {
 // in a way the runtime reports only as no hands (logged once, after 30 s in
 // focus with neither a tracked hand nor a pointer from a controller).
 void note_hands_seen(bool tracked, bool pointer) {
-  static std::chrono::steady_clock::time_point since{};
+  static std::chrono::steady_clock::time_point last{};
+  static std::chrono::steady_clock::duration focusedFor{};
   static bool done = false;
-  if (done || !B.handTrackers[0] || !B.focused)
+  if (done || !B.handTrackers[0])
     return;
+  if (!B.focused) {
+    last = {}; // time out of focus doesn't count
+    return;
+  }
   const auto now = std::chrono::steady_clock::now();
   if (tracked || pointer) {
     done = true;
     if (tracked)
       Log.info("Hand tracking: first hand seen");
-  } else if (since == std::chrono::steady_clock::time_point{}) {
-    since = now;
-  } else if (now - since > std::chrono::seconds(30)) {
+    return;
+  }
+  if (last != std::chrono::steady_clock::time_point{})
+    focusedFor += now - last;
+  last = now;
+  if (focusedFor > std::chrono::seconds(30)) {
     done = true;
     Log.warn("Hand tracking unavailable: permission? (no hand seen in 30 s in focus; or the hands were never "
              "raised)");
@@ -3415,11 +3423,16 @@ void request_refresh_rate() {
     return;
   }
   uint32_t n = 0;
-  if (XR_FAILED(B.enumerateRefreshRates(B.session, 0, &n, nullptr)) || n == 0)
+  if (const XrResult r = B.enumerateRefreshRates(B.session, 0, &n, nullptr); XR_FAILED(r) || n == 0) {
+    Log.info("XR probe: display refresh rates: none listed (XrResult {})", static_cast<int>(r));
     return;
+  }
   std::vector<float> rates(n);
-  if (XR_FAILED(B.enumerateRefreshRates(B.session, n, &n, rates.data())))
+  if (const XrResult r = B.enumerateRefreshRates(B.session, n, &n, rates.data()); XR_FAILED(r)) {
+    Log.info("XR probe: display refresh rates: enumeration failed (XrResult {})", static_cast<int>(r));
     return;
+  }
+  rates.resize(n);
   std::string list;
   for (float r : rates)
     list += fmt::format("{}{:.0f}", list.empty() ? "" : ", ", r);
@@ -3927,6 +3940,10 @@ void locate_hands(XrTime time) {
       hand.held = hand.held ? grip > 0.35f : grip > 0.65f;
       const float trigger = action_float(h == 0 ? B.trigL : B.trigR);
       hand.sel = hand.sel ? trigger > 0.35f : trigger > 0.65f;
+      // XR_EXT_hand_interaction's hands (no joints, no controller) have no
+      // trigger: the pinch that grabs also clicks.
+      if (B.hasHandInteractionExt && !B.touchCurrent)
+        hand.sel = hand.sel || hand.held;
     } else if (!wasTracked) {
       hand.held = false; // put the controller down: the pinch starts open
     }
