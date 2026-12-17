@@ -3942,8 +3942,12 @@ void locate_hands(XrTime time) {
       hand.sel = hand.sel ? trigger > 0.35f : trigger > 0.65f;
       // XR_EXT_hand_interaction's hands (no joints, no controller) have no
       // trigger: the pinch that grabs also clicks.
-      if (B.hasHandInteractionExt && !B.touchCurrent)
+      if (B.hasHandInteractionExt && !B.touchCurrent) {
         hand.sel = hand.sel || hand.held;
+        // Joints lost mid-pinch: the same pinch carrying on, not a new press.
+        if (wasTracked && hand.wasHeld)
+          hand.wasSel = hand.sel;
+      }
     } else if (!wasTracked) {
       hand.held = false; // put the controller down: the pinch starts open
     }
