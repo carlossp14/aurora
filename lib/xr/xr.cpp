@@ -491,6 +491,11 @@ struct Bridge {
   XrPassthroughFB passthrough = XR_NULL_HANDLE;
   XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
   bool running = false;
+  // The environment blend modes the runtime offers for the stereo view
+  // configuration, its preference first (xrEnumerateEnvironmentBlendModes),
+  // and the one the last frame ended with (pick_blend_mode).
+  std::vector<XrEnvironmentBlendMode> blendModes;
+  XrEnvironmentBlendMode blendMode = XR_ENVIRONMENT_BLEND_MODE_MAX_ENUM;
 
   // Dawn's device (borrowed: Dawn owns it), set by begin_frame before the XR
   // thread starts. `queue` is the spare queue Dawn created for us (index
@@ -724,6 +729,59 @@ VkImageMemoryBarrier barrier(VkImage img, VkImageLayout from, VkImageLayout to, 
   return b;
 }
 
+std::string blend_mode_name(XrEnvironmentBlendMode m) {
+  switch (m) {
+  case XR_ENVIRONMENT_BLEND_MODE_OPAQUE:
+    return "opaque";
+  case XR_ENVIRONMENT_BLEND_MODE_ADDITIVE:
+    return "additive";
+  case XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND:
+    return "alpha blend";
+  default:
+    return fmt::format("{}", static_cast<int>(m));
+  }
+}
+
+bool blend_mode_offered(XrEnvironmentBlendMode m) {
+  return std::find(B.blendModes.begin(), B.blendModes.end(), m) != B.blendModes.end();
+}
+
+// AURORA_XR_BLEND=opaque|alpha|additive (XR_ENVIRONMENT_BLEND_MODE_MAX_ENUM:
+// unset or not one of those).
+XrEnvironmentBlendMode forced_blend_mode() {
+  static const XrEnvironmentBlendMode forced = [] {
+    const char* v = std::getenv("AURORA_XR_BLEND");
+    const std::string_view s = v != nullptr ? v : "";
+    return s == "opaque"     ? XR_ENVIRONMENT_BLEND_MODE_OPAQUE
+           : s == "alpha"    ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
+           : s == "additive" ? XR_ENVIRONMENT_BLEND_MODE_ADDITIVE
+                             : XR_ENVIRONMENT_BLEND_MODE_MAX_ENUM;
+  }();
+  return forced;
+}
+
+// The environment blend mode a frame ends with (docs/aura-xr.md, "XR layer"):
+// - With XR_FB_passthrough (Quest) opaque, as always: mixed reality's room is
+//   passthrough's own layer under ours.
+// - Mixed reality without it: alpha blend (video see-through), else additive
+//   (optical see-through, where black is clear), else opaque.
+// - Full VR: opaque, else the runtime's first.
+// AURORA_XR_BLEND picks a mode instead, if the runtime offers it.
+XrEnvironmentBlendMode pick_blend_mode(bool mixedReality) {
+  if (const XrEnvironmentBlendMode forced = forced_blend_mode(); blend_mode_offered(forced))
+    return forced;
+  if (B.hasPassthroughExt || B.blendModes.empty())
+    return XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+  if (mixedReality) {
+    if (blend_mode_offered(XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND))
+      return XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
+    if (blend_mode_offered(XR_ENVIRONMENT_BLEND_MODE_ADDITIVE))
+      return XR_ENVIRONMENT_BLEND_MODE_ADDITIVE;
+  }
+  return blend_mode_offered(XR_ENVIRONMENT_BLEND_MODE_OPAQUE) ? XR_ENVIRONMENT_BLEND_MODE_OPAQUE
+                                                              : B.blendModes.front();
+}
+
 // ---------------------------------------------------------------- XR thread: setup
 
 bool create_instance() {
@@ -881,6 +939,30 @@ bool create_instance() {
   XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};
   si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
   XR_TRY(xrGetSystem(B.instance, &si, &B.systemId));
+  {
+    // The blend modes for the view configuration the session uses.
+    uint32_t nb = 0;
+    if (XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(B.instance, B.systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                      0, &nb, nullptr)) &&
+        nb > 0) {
+      B.blendModes.resize(nb);
+      if (XR_FAILED(xrEnumerateEnvironmentBlendModes(B.instance, B.systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                     nb, &nb, B.blendModes.data())))
+        nb = 0;
+      B.blendModes.resize(nb);
+    }
+    std::string list;
+    for (XrEnvironmentBlendMode m : B.blendModes)
+      list += fmt::format("{}{}", list.empty() ? "" : ", ", blend_mode_name(m));
+    const XrEnvironmentBlendMode forced = forced_blend_mode();
+    Log.info("XR probe: environment blend modes offered: {}; mixed reality ends frames {}, full VR {}{}",
+             list.empty() ? "none listed" : list, blend_mode_name(pick_blend_mode(true)),
+             blend_mode_name(pick_blend_mode(false)),
+             forced == XR_ENVIRONMENT_BLEND_MODE_MAX_ENUM ? ""
+             : blend_mode_offered(forced)
+                 ? " (AURORA_XR_BLEND)"
+                 : fmt::format(" (AURORA_XR_BLEND={} not offered: ignored)", blend_mode_name(forced)));
+  }
   {
     XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
     XrSystemEnvironmentRaycastPropertiesMETA raycast{XR_TYPE_SYSTEM_ENVIRONMENT_RAYCAST_PROPERTIES_META};
@@ -9680,9 +9762,24 @@ bool render_xr_frame() {
     ptLayer.layerHandle = B.passthroughLayer;
     layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ptLayer);
   }
+  // The blend mode follows the game's mixed reality / full VR choice
+  // (aurora_xr_set_passthrough); always opaque with XR_FB_passthrough.
+  const bool mixedReality = g_passthroughWanted;
+  const XrEnvironmentBlendMode blend = pick_blend_mode(mixedReality);
+  if (blend != B.blendMode) {
+    Log.info("Environment blend mode: {} ({})", blend_mode_name(blend), mixedReality ? "mixed reality" : "full VR");
+    B.blendMode = blend;
+  }
+  // The stage's shadow darkens the room: passthrough's (Quest), or the room
+  // seen through an alpha-blended display. An additive display can't darken
+  // anything, so there it's off unless AURORA_XR_SURFACE_SHADOW=1.
+  static const bool additiveShadow = env_flag("AURORA_XR_SURFACE_SHADOW", false);
+  const bool shadowRoom = roomShown || (!B.hasPassthroughExt && mixedReality &&
+                                        (blend == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND ||
+                                         (blend == XR_ENVIRONMENT_BLEND_MODE_ADDITIVE && additiveShadow)));
   XrCompositionLayerQuad shadowQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
   XrCompositionLayerColorScaleBiasKHR shadowTint{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
-  const bool shadow = build_shadow_layer(shadowQuad, shadowTint, fs.shouldRender && fight && roomShown);
+  const bool shadow = build_shadow_layer(shadowQuad, shadowTint, fs.shouldRender && fight && shadowRoom);
   // The room's grade, while a fight that isn't held for placing shows over it.
   grade_frame(fight && placing == 0 && calibrating == 0 && roomShown);
   int shadowIndex = -1;
@@ -9849,7 +9946,7 @@ bool render_xr_frame() {
   layerCount = sanitize_layers(layers.data(), layerCount);
   XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
   fei.displayTime = fs.predictedDisplayTime;
-  fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+  fei.environmentBlendMode = blend;
   fei.layerCount = layerCount;
   fei.layers = layers.data();
   section(7);
@@ -9868,6 +9965,14 @@ bool render_xr_frame() {
       if (refused++ < 5)
         Log.error("xrEndFrame failed: XrResult {} ({} layers); this frame shows the room alone",
                   static_cast<int>(r), layerCount);
+      // A blend mode the runtime listed but refuses: never again; the retry
+      // and later frames take the next one it offers.
+      if (r == XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED) {
+        Log.error("Environment blend mode {} refused", blend_mode_name(fei.environmentBlendMode));
+        B.blendModes.erase(std::remove(B.blendModes.begin(), B.blendModes.end(), fei.environmentBlendMode),
+                           B.blendModes.end());
+        fei.environmentBlendMode = pick_blend_mode(mixedReality);
+      }
       fei.layerCount = roomShown ? 1 : 0;
       XR_TRY(xrEndFrame(B.session, &fei));
     }
