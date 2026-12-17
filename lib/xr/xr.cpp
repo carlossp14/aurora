@@ -620,6 +620,9 @@ struct Bridge {
   // (create_input). Off where XR_FB_passthrough is (Quest, as before);
   // AURORA_XR_HAND_INTERACTION=0/1 decides instead.
   bool hasHandInteractionExt = false;
+  // Either hand's current interaction profile is Touch controllers
+  // (update_interaction_profiles).
+  bool touchCurrent = false;
   PFN_xrCreateHandTrackerEXT createHandTracker = nullptr;
   PFN_xrDestroyHandTrackerEXT destroyHandTracker = nullptr;
   PFN_xrLocateHandJointsEXT locateHandJoints = nullptr;
@@ -6905,7 +6908,10 @@ void build_placing_layers(PlacingLayers& out, int mode) {
   }
   prevHeadYaw = headYaw;
   // Hands, if one is tracked (a controller put down), else controllers.
-  const bool hands = G.hands[0].tracked || G.hands[1].tracked;
+  // Without XR_FB_passthrough (not Quest), hands too while no Touch
+  // controller is current: glasses with no controllers shouldn't show the
+  // Touch cards whenever the hands drop out of view.
+  const bool hands = G.hands[0].tracked || G.hands[1].tracked || (!B.hasPassthroughExt && !B.touchCurrent);
   std::lock_guard lock{g_placingMutex};
   const auto ready = [](PlacingImage& img, const char* what) {
     if (img.width == 0)
@@ -10253,17 +10259,20 @@ void log_slots(const char* why) {
 
 // XR probe: the interaction profile the runtime made current for each hand
 // (XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED): which of create_input's
-// suggestions it took.
-void log_interaction_profiles() {
+// suggestions it took. Also whether either hand is a Touch controller now
+// (B.touchCurrent).
+void update_interaction_profiles() {
   if (!B.actionSet)
     return;
   std::string out;
+  bool touch = false;
   for (const char* user : {"/user/hand/left", "/user/hand/right"}) {
     XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
     std::string name = "none";
     if (XR_FAILED(xrGetCurrentInteractionProfile(B.session, path(user), &st))) {
       name = "unknown";
     } else if (st.interactionProfile != XR_NULL_PATH) {
+      touch |= st.interactionProfile == path("/interaction_profiles/oculus/touch_controller");
       char buf[XR_MAX_PATH_LENGTH];
       uint32_t len = 0;
       if (XR_SUCCEEDED(xrPathToString(B.instance, st.interactionProfile, sizeof buf, &len, buf)))
@@ -10271,6 +10280,7 @@ void log_interaction_profiles() {
     }
     out += fmt::format("{}{} {}", out.empty() ? "" : ", ", user, name);
   }
+  B.touchCurrent = touch;
   Log.info("XR probe: interaction profiles: {}", out);
 }
 
@@ -10328,7 +10338,7 @@ bool poll_events() {
     } else if (ev.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
       update_pacing();
     } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
-      log_interaction_profiles();
+      update_interaction_profiles();
     } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
       return false;
 #ifdef XR_META_boundary_visibility
