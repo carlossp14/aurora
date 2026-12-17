@@ -135,7 +135,7 @@ typedef struct {
    * OpenXR builds, mixed reality, for the room around the stage. No
    * contact shadow on the surface under the stage
    * (aurora_xr_set_stage_shadow changes it as the game runs);
-   * AURORA_XR_RAYCAST and AURORA_XR_SURFACE_SHADOW override it.
+   * AURORA_XR_SURFACE_SHADOW overrides it.
    */
   bool xrNoStageShadow;
   /*
@@ -146,8 +146,8 @@ typedef struct {
   int32_t xrFoveation;
   /*
    * OpenXR builds: how fights are lit. 0 the game's own lighting; 1
-   * Roomtone, the room's light from the headset's passthrough cameras
-   * (which needs their permission: without it the game's own lighting).
+   * Roomtone, the room's light from a camera the platform streams
+   * (which needs its permission: without it the game's own lighting).
    * Set at launch only (its pipelines differ from the game's own);
    * AURORA_XR_ROOM_LIGHT overrides it.
    */

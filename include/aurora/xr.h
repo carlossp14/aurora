@@ -1,9 +1,10 @@
 #ifndef AURORA_XR_H
 #define AURORA_XR_H
 
-/* Headset controller input for XR builds (AURORA_ENABLE_OPENXR).
- * The XR thread reads the controllers through OpenXR each display frame; the
- * game thread merges the newest state into its pad input. */
+/* The XR layer for XR builds (AURORA_ENABLE_OPENXR), for Android XR glasses
+ * (optical see-through, hands and Bluetooth gamepads, no motion
+ * controllers). The XR thread reads the hands through OpenXR each display
+ * frame; the game's pad is the gamepad. */
 
 #include <dolphin/pad.h>
 
@@ -13,13 +14,17 @@
 extern "C" {
 #endif
 
-/* Latest controller state as a GameCube pad for port 1. Returns false when
- * there is none (no XR session, or the app is not focused), in which case
- * *out is left untouched. Safe to call from any thread. */
+/* The XR pad for port 1: a neutral GameCube pad (no buttons, sticks
+ * centred, triggers released) while the session is focused, since the
+ * glasses have no controller buttons; the game merges it with the gamepad as
+ * before. Returns false when there is none (no XR session, or the app is not
+ * focused), in which case *out is left untouched. Safe to call from any
+ * thread. */
 bool aurora_xr_get_pad(PADStatus* out);
 
-/* The GameCube rumble motor, played on both controllers' haptics while on
- * (AURORA_XR_RUMBLE sets the strength). Any thread. */
+/* The GameCube rumble motor. A no-op: the glasses have no controller
+ * haptics (the gamepad rumbles through the platform's pad path). Any
+ * thread. */
 void aurora_xr_set_rumble(bool on);
 
 /* Where a laser points on the virtual screen's picture (menus), in the
@@ -108,8 +113,8 @@ void aurora_xr_adopt_stage(void);
 bool aurora_xr_stage_adopted(void);
 
 /* The pictures shown while placing (aurora_xr_set_placing): 0 the how-to
- * cards, 1 the button legend, for Touch controllers; 2 and 3 the same for
- * tracked hands, shown instead while a hand is tracked. `rgba` is width x height straight-alpha
+ * cards, 1 the button legend, for controllers; 2 and 3 the same for hands,
+ * shown instead whenever given. `rgba` is width x height straight-alpha
  * RGBA8, copied before returning. Once each, before the first placing. */
 void aurora_xr_set_placing_image(int which, int width, int height, const unsigned char* rgba);
 
@@ -136,7 +141,7 @@ void aurora_xr_set_placing_clip(int which, int width, int height, const unsigned
  * 2.5 s, for a desktop without a camera. Any thread. */
 void aurora_xr_set_calibrating(int mode);
 
-/* Its pictures: 0 the card, 1 the legend for Touch controllers, 2 for
+/* Its pictures: 0 the card, 1 the legend for controllers, 2 for
  * tracked hands (shown instead while a hand is tracked), 3 the markers: a
  * row of square markers, the nth light's the nth (the last for the rest).
  * Straight-alpha RGBA8, copied; given again whenever one changes (the
@@ -175,9 +180,10 @@ bool aurora_xr_calibration_ring(int* number, float pos[3]);
  * Any thread. */
 void aurora_xr_set_room_light_held(bool vanilla);
 
-/* Whether the room shows behind the game (passthrough): on for mixed
- * reality, off for full VR, where passthrough is stopped, not just hidden.
- * On by default. Any thread. */
+/* Whether the room shows behind the game: on for mixed reality (the
+ * display's own see-through: additive or alpha-blended), off for full VR
+ * (opaque, where the runtime offers it). It picks each frame's environment
+ * blend mode (AURORA_XR_BLEND forces one). On by default. Any thread. */
 void aurora_xr_set_passthrough(bool on);
 
 /* True once OpenXR was wanted (AURORA_XR) but could not start, or its
@@ -231,7 +237,7 @@ void aurora_xr_set_stage_top(float y);
 void aurora_xr_set_stage_footprint(float xmin, float xmax, float zmin, float zmax, float ybottom);
 
 /* Room capture, for XR room lighting (the dev tools' Light page, source
- * ROOM): the platform streams a passthrough camera while one runs, and
+ * ROOM): the platform streams a camera of its own while one runs, and
  * hands in each frame reduced to a grid of mean colour; the room's light
  * is made from them by where the head looked.
  *
@@ -250,13 +256,10 @@ void aurora_xr_room_capture_camera(const float rotation[4], const float translat
  * exposure (ms) and sensitivity (ISO); unknown ones negative (the frame is then left out). Any thread. */
 void aurora_xr_room_capture_frame(const float* rgb, int cols, int rows, float exposure_ms, float iso);
 
-/* The room's colour grade for the current stage's fights in mixed reality:
- * passthrough tinted toward the stage's palette, a gain per channel (linear
- * light) and a saturation; 1, 1, 1, 1 is none. It fades in as a fight starts
- * (or its placing hold is let go) and out as the fight ends. It may change
- * during a fight, as often as every frame (a stage whose own lighting
- * changes): the room follows within about 100 ms.
- * aurora_xr_set_stage resets it to none. Any thread. */
+/* The room's colour grade for the current stage's fights: a gain per
+ * channel (linear light) and a saturation; 1, 1, 1, 1 is none. A no-op: an
+ * optical see-through display shows the room itself, which nothing can
+ * tint. Any thread. */
 void aurora_xr_set_room_grade(float r, float g, float b, float saturation);
 
 /* The game: a heavy effect starts this frame (a KO's explosion). Dynamic

@@ -7,8 +7,8 @@
 // Vulkan device that the OpenXR runtime created (Dawn can neither adopt a
 // foreign VkDevice nor expose its own). An XR thread copies each finished
 // frame into a quad-layer swapchain -- a virtual screen floating in front of
-// the player -- composited over passthrough where the runtime supports
-// XR_FB_passthrough.
+// the player -- composited over the room the display sees through (additive
+// or alpha-blended, by the runtime's environment blend modes).
 //
 // Design notes and measurements: xr-toolchain/prototypes/dawn-xr-bridge.
 //

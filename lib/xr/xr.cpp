@@ -8,7 +8,6 @@
 #include "../gfx/recording.hpp"
 #include "../gfx/xr_replay.hpp"
 #include "../gx/gx.hpp"
-#include "../dolphin/pad/fight.hpp"
 
 #include <aurora/gfx.hpp>
 #include <dolphin/pad.h>
@@ -225,8 +224,8 @@ struct DynamicResolution {
   // eye pass.
   //
   // The target is what a game frame leaves us on the GPU: its 16.7 ms less
-  // the compositor's work over the display frames it spans (measured with
-  // XR_META_performance_metrics, 2.3 ms each otherwise; about 4.6 ms a game
+  // the compositor's work over the display frames it spans (g_compositorGpuMs
+  // where a runtime counter measures it, 2.3 ms each otherwise; about 4.6 ms a game
   // frame at 120 Hz), less headroom. The frame times the controller reads
   // include the compositor's preemptions of our passes. Mute City with four
   // fighters at 120 Hz: 10.2 ms frames held every 2-display-frame slot,
@@ -364,8 +363,9 @@ int64_t g_paceTickNs = 0; // monotonic_ns() when g_paceTick last moved (aurora_x
 std::atomic<int> g_displayPerGameFrame{0};
 std::atomic<float> g_displayHz{0.f}; // the display's refresh rate (0: unknown)
 std::atomic<float> g_refreshHz{0.f}; // the display's own, also with SpaceWarp's loop at half of it
-// The compositor's GPU time per display frame (ms, XR_META_performance_metrics;
-// negative: unknown), polled by the XR thread for dynamic resolution.
+// The compositor's GPU time per display frame (ms; negative: unknown, and
+// dynamic resolution assumes a typical one). Nothing measures it now: a
+// runtime counter (XR_ANDROID_performance_metrics) could set it.
 std::atomic<float> g_compositorGpuMs{-1.f};
 std::atomic<uint64_t> g_lastTickFrame{0}; // the display frame of the newest tick
 // 3D images the headset held past their display frames during a fight (XR
@@ -439,7 +439,8 @@ struct PlacingImage {
   XrSwapchain swapchain = XR_NULL_HANDLE;
 };
 std::mutex g_placingMutex;
-// The cards and the legend for Touch controllers, then for tracked hands.
+// The cards and the legend for controllers, then for tracked hands (the
+// hands' shown wherever the game gives them).
 std::array<PlacingImage, 4> g_placingImages;
 // Looping clips shown over the cards' pictures (aurora_xr_set_placing_clip):
 // a grid of frames, played forward then back. 0-2 on the controllers'
@@ -453,18 +454,15 @@ struct PlacingClip {
 std::array<PlacingClip, 6> g_placingClips;
 
 // Set by the game (aurora_xr_set_passthrough): mixed reality shows the room,
-// full VR doesn't. The XR thread pauses or starts passthrough to match.
+// full VR doesn't. The XR thread picks the frame's environment blend mode to
+// match (pick_blend_mode).
 std::atomic<bool> g_passthroughWanted{true};
 
-// The game's rumble motor (aurora_xr_set_rumble); the XR thread drives the
-// controllers' haptics to match.
-std::atomic<bool> g_rumbleWanted{false};
-
-// Controller input, written by the XR thread, read by the game thread: the
-// controllers' own inputs, made a GameCube pad as the game reads it
-// (aurora_xr_get_pad), through the fight mapping in a fight.
+// Whether the XR pad is live (aurora_xr_get_pad): the session is focused and
+// has its action set. There are no controller buttons on Android XR glasses
+// (hands and Bluetooth gamepads only), so the pad it gives is a neutral one,
+// kept so the game's pad merge sees what it always saw.
 std::mutex g_padMutex;
-PADFightRaw g_touchRaw{};
 bool g_padValid = false;
 // Where a laser points on the virtual screen's picture, for the game
 // (aurora_xr_screen_pointer). Under g_padMutex.
@@ -487,9 +485,6 @@ struct Bridge {
   XrSession session = XR_NULL_HANDLE;
   XrSpace space = XR_NULL_HANDLE;
   int64_t swapFormat = 0;
-  bool hasPassthroughExt = false;
-  XrPassthroughFB passthrough = XR_NULL_HANDLE;
-  XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
   bool running = false;
   // The environment blend modes the runtime offers for the stereo view
   // configuration, its preference first (xrEnumerateEnvironmentBlendModes),
@@ -523,84 +518,28 @@ struct Bridge {
   bool hasSpaceWarpExt = false;
   bool appSw = false;
   uint32_t mvWidth = 0, mvHeight = 0;
-#ifdef XR_META_performance_metrics
-  // The runtime's own counters (XR_META_performance_metrics): the
-  // compositor's GPU time per display frame, for dynamic resolution's budget.
-  bool hasPerfMetricsExt = false;
-  PFN_xrSetPerformanceMetricsStateMETA setPerfMetricsState = nullptr;
-  PFN_xrQueryPerformanceMetricsCounterMETA queryPerfMetric = nullptr;
-  XrPath compositorGpuPath = XR_NULL_PATH;
-#endif
   PFN_xrPerfSettingsSetPerformanceLevelEXT setPerformanceLevel = nullptr;
   PFN_xrEnumerateDisplayRefreshRatesFB enumerateRefreshRates = nullptr;
   PFN_xrRequestDisplayRefreshRateFB requestRefreshRate = nullptr;
   PFN_xrGetDisplayRefreshRateFB getRefreshRate = nullptr;
   uint64_t displayFrame = 0;
 
-  PFN_xrCreatePassthroughFB createPassthrough = nullptr;
-  PFN_xrDestroyPassthroughFB destroyPassthrough = nullptr;
-  PFN_xrCreatePassthroughLayerFB createPassthroughLayer = nullptr;
-  PFN_xrDestroyPassthroughLayerFB destroyPassthroughLayer = nullptr;
-  PFN_xrPassthroughStartFB startPassthrough = nullptr;
-  PFN_xrPassthroughPauseFB pausePassthrough = nullptr;
-  bool passthroughRunning = false;
-  // The room's grade (XR worker: the room's grade): passthrough styles, and
-  // colour LUTs where XR_META_passthrough_color_lut is offered.
-  PFN_xrPassthroughLayerSetStyleFB setPassthroughStyle = nullptr;
-  bool hasColorLutExt = false;
-  uint32_t maxLutResolution = 0;
-  PFN_xrCreatePassthroughColorLutMETA createColorLut = nullptr;
-  PFN_xrDestroyPassthroughColorLutMETA destroyColorLut = nullptr;
-  PFN_xrUpdatePassthroughColorLutMETA updateColorLut = nullptr;
   // The real surface under the stage (XR worker: the surface under the
-  // stage): XR_META_environment_raycast, which needs XR_EXT_future, and
-  // XR_EXT_local_floor's floor where there is no raycast.
-  bool hasFutureExt = false, hasEnvRaycastExt = false, hasLocalFloorExt = false;
-  bool envRaycast = false; // enabled, and the system says it can
-  PFN_xrCreateEnvironmentRaycasterAsyncMETA createRaycasterAsync = nullptr;
-  PFN_xrCreateEnvironmentRaycasterCompleteMETA createRaycasterComplete = nullptr;
-  PFN_xrDestroyEnvironmentRaycasterMETA destroyRaycaster = nullptr;
-  PFN_xrPerformEnvironmentRaycastMETA performRaycast = nullptr;
-  PFN_xrPollFutureEXT pollFuture = nullptr;
-  PFN_xrCancelFutureEXT cancelFuture = nullptr;
+  // stage): XR_EXT_local_floor's floor, until a raycast backend (Android XR
+  // trackables) measures the surface itself.
+  bool hasLocalFloorExt = false;
   XrSpace floorSpace = XR_NULL_HANDLE; // LOCAL_FLOOR
-  // The stage spot's spatial anchor (the stage spot's anchor):
-  // XR_FB_spatial_entity to make and locate it, XR_META_spatial_entity_
-  // persistence to save it, XR_META_spatial_entity_discovery to find it again.
-  bool hasSpatialEntityExt = false, hasSpacePersistenceExt = false, hasSpaceDiscoveryExt = false;
-  bool hasEnvDepthExt = false, envDepth = false; // XR_META_environment_depth: offered and wanted; the system can
-  bool anchors = false; // all three, and the system says it can
-  PFN_xrCreateSpatialAnchorFB createSpatialAnchor = nullptr;
-  PFN_xrSetSpaceComponentStatusFB setComponentStatus = nullptr;
-  PFN_xrGetSpaceComponentStatusFB getComponentStatus = nullptr;
-  PFN_xrSaveSpacesMETA saveSpaces = nullptr;
-  PFN_xrEraseSpacesMETA eraseSpaces = nullptr;
-  PFN_xrDiscoverSpacesMETA discoverSpaces = nullptr;
-  PFN_xrRetrieveSpaceDiscoveryResultsMETA retrieveDiscovery = nullptr;
   XrSwapchain shadowSwapchain = XR_NULL_HANDLE;
   // The most composition layers a frame may have (XrSystemGraphicsProperties).
   uint32_t maxLayers = 16;
-#ifdef XR_META_boundary_visibility
-  // The Guardian boundary, hidden while passthrough shows the room.
-  bool hasBoundaryVisibilityExt = false;
-  PFN_xrRequestBoundaryVisibilityMETA requestBoundaryVisibility = nullptr;
-  bool boundarySuppressed = false; // last request
-#endif
 
   std::string dumpDir; // AURORA_XR_DUMP
 
-  // Controller input
+  // Hand input: pointing and grabbing (the arena while a fight is paused,
+  // the screen in the menus).
   XrActionSet actionSet = XR_NULL_HANDLE;
-  XrAction stickMain = XR_NULL_HANDLE, stickC = XR_NULL_HANDLE;
-  XrAction btnA = XR_NULL_HANDLE, btnB = XR_NULL_HANDLE, btnX = XR_NULL_HANDLE, btnY = XR_NULL_HANDLE;
-  XrAction btnStart = XR_NULL_HANDLE;
-  std::array<XrAction, 2> gripBtn{}, stickClick{}; // left, right
-  XrAction trigL = XR_NULL_HANDLE, trigR = XR_NULL_HANDLE;
-  // Pointing and grabbing the arena while a fight is paused.
   std::array<XrAction, 2> aim{}, grab{};
   std::array<XrSpace, 2> aimSpace{};
-  // The game's rumble, on both controllers' haptics (aurora_xr_set_rumble).
-  XrAction rumble = XR_NULL_HANDLE;
   // Uploads to static swapchains still on the GPU: freed once their fence
   // signals (free_finished_uploads), never waited on mid-session.
   struct Upload {
@@ -610,19 +549,12 @@ struct Bridge {
     VkFence fence = VK_NULL_HANDLE;
   };
   std::vector<Upload> uploads;
-  bool pointerMode = false; // last frame: the grips grab (paused fight, or a laser on the screen) instead of pressing Z
-  bool triggersClick = false; // last frame: a laser on the screen, so the triggers click instead of pressing L and R
-  int reelHand = -1;        // last frame: the controller dragging the screen; its stick pushes and pulls it
-  std::array<float, 2> stickY{}; // each controller's raw thumbstick Y (left: control stick, right: C-stick)
   // Hand tracking (XR_EXT_hand_tracking): pinches grab the arena too.
   bool hasHandTrackingExt = false;
   // XR_EXT_hand_interaction: the runtime's own aim and pinch for bare hands
-  // (create_input). Off where XR_FB_passthrough is (Quest, as before);
-  // AURORA_XR_HAND_INTERACTION=0/1 decides instead.
+  // (create_input). On where offered; AURORA_XR_HAND_INTERACTION=0 leaves it
+  // off.
   bool hasHandInteractionExt = false;
-  // Either hand's current interaction profile is Touch controllers
-  // (update_interaction_profiles).
-  bool touchCurrent = false;
   PFN_xrCreateHandTrackerEXT createHandTracker = nullptr;
   PFN_xrDestroyHandTrackerEXT destroyHandTracker = nullptr;
   PFN_xrLocateHandJointsEXT locateHandJoints = nullptr;
@@ -689,12 +621,6 @@ float env_float(const char* name, float def) {
   const float f = std::strtof(v, &end);
   return end != v ? f : def;
 }
-
-// The room's colour grade (T5) is off unless asked for, and has no launcher
-// setting: how dark a room should go depends on how lit it is, which it
-// doesn't know yet. Only AURORA_XR_GRADE=1 turns it on (the dev tools'
-// Tint page tunes it, with it on).
-bool grade_wanted() { return env_flag("AURORA_XR_GRADE", false); }
 
 // How often the GPU timing and dynamic resolution lines are logged:
 // AURORA_XR_LOG_PERIOD seconds, 10 by default (1 lines them up with what
@@ -768,16 +694,15 @@ XrEnvironmentBlendMode forced_blend_mode() {
 }
 
 // The environment blend mode a frame ends with (docs/aura-xr.md, "XR layer"):
-// - With XR_FB_passthrough (Quest) opaque, as always: mixed reality's room is
-//   passthrough's own layer under ours.
-// - Mixed reality without it: alpha blend (video see-through), else additive
-//   (optical see-through, where black is clear), else opaque.
+// - Mixed reality: alpha blend (video see-through), else additive (optical
+//   see-through, where black is clear), else opaque.
 // - Full VR: opaque, else the runtime's first.
+// - None listed: opaque.
 // AURORA_XR_BLEND picks a mode instead, if the runtime offers it.
 XrEnvironmentBlendMode pick_blend_mode(bool mixedReality) {
   if (const XrEnvironmentBlendMode forced = forced_blend_mode(); blend_mode_offered(forced))
     return forced;
-  if (B.hasPassthroughExt || B.blendModes.empty())
+  if (B.blendModes.empty())
     return XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
   if (mixedReality) {
     if (blend_mode_offered(XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND))
@@ -828,49 +753,30 @@ bool create_instance() {
   bool hasVk2 = false;
   for (const auto& p : props) {
     hasVk2 |= !std::strcmp(p.extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
-    B.hasPassthroughExt |= !std::strcmp(p.extensionName, XR_FB_PASSTHROUGH_EXTENSION_NAME);
     B.hasRefreshRateExt |= !std::strcmp(p.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     B.hasColorScaleBias |= !std::strcmp(p.extensionName, XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME);
     B.hasPerfSettingsExt |= !std::strcmp(p.extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
-#ifdef XR_META_performance_metrics
-    B.hasPerfMetricsExt |= !std::strcmp(p.extensionName, XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
-#endif
     B.hasHandTrackingExt |= !std::strcmp(p.extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME);
 #ifdef XR_EXT_hand_interaction
     B.hasHandInteractionExt |= !std::strcmp(p.extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
 #endif
     B.hasSpaceWarpExt |= !std::strcmp(p.extensionName, XR_FB_SPACE_WARP_EXTENSION_NAME);
-#ifdef XR_META_boundary_visibility
-    B.hasBoundaryVisibilityExt |= !std::strcmp(p.extensionName, XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME);
-#endif
-    B.hasFutureExt |= !std::strcmp(p.extensionName, XR_EXT_FUTURE_EXTENSION_NAME);
-    B.hasEnvRaycastExt |= !std::strcmp(p.extensionName, XR_META_ENVIRONMENT_RAYCAST_EXTENSION_NAME);
     B.hasLocalFloorExt |= !std::strcmp(p.extensionName, XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
-    B.hasColorLutExt |= !std::strcmp(p.extensionName, XR_META_PASSTHROUGH_COLOR_LUT_EXTENSION_NAME);
-    B.hasSpatialEntityExt |= !std::strcmp(p.extensionName, XR_FB_SPATIAL_ENTITY_EXTENSION_NAME);
-    B.hasSpacePersistenceExt |= !std::strcmp(p.extensionName, XR_META_SPATIAL_ENTITY_PERSISTENCE_EXTENSION_NAME);
-    B.hasSpaceDiscoveryExt |= !std::strcmp(p.extensionName, XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME);
-#ifdef XR_META_environment_depth
-    B.hasEnvDepthExt |= !std::strcmp(p.extensionName, XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME);
-#endif
   }
   if (!hasVk2) {
     Log.error("OpenXR runtime lacks XR_KHR_vulkan_enable2");
     return false;
   }
+  // Every extension below is on Android XR's supported list
+  // (developer.android.com/develop/xr/openxr/extensions) and enabled only
+  // where the runtime offers it.
   std::vector<const char*> exts{XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
-  if (B.hasPassthroughExt)
-    exts.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
   if (B.hasRefreshRateExt)
     exts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
   if (B.hasColorScaleBias)
     exts.push_back(XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME);
   if (B.hasPerfSettingsExt)
     exts.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
-#ifdef XR_META_performance_metrics
-  if (B.hasPerfMetricsExt)
-    exts.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
-#endif
   // On wherever the runtime offers it, unless the host turned it off
   // (AuroraConfig::xrNoSpaceWarp; AURORA_XR_APPSW=0/1 overrides). Multiview
   // is decided later (with Dawn's device): size_stereo_stream.
@@ -882,58 +788,17 @@ bool create_instance() {
   if (B.hasHandTrackingExt)
     exts.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
 #ifdef XR_EXT_hand_interaction
-  // The hands' own interaction profile (create_input); not with
-  // XR_FB_passthrough, so Quest's runtime keeps reporting bare hands as it
-  // did (simple_controller).
-  B.hasHandInteractionExt &= env_flag("AURORA_XR_HAND_INTERACTION", !B.hasPassthroughExt);
+  // The hands' own interaction profile (create_input).
+  // AURORA_XR_HAND_INTERACTION=0 leaves it off.
+  B.hasHandInteractionExt &= env_flag("AURORA_XR_HAND_INTERACTION", true);
   if (B.hasHandInteractionExt)
     exts.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
 #endif
-#ifdef XR_META_boundary_visibility
-  // AURORA_XR_BOUNDARY=1 keeps the Guardian boundary in mixed reality.
-  B.hasBoundaryVisibilityExt &= !env_flag("AURORA_XR_BOUNDARY", false);
-  if (B.hasBoundaryVisibilityExt)
-    exts.push_back(XR_META_BOUNDARY_VISIBILITY_EXTENSION_NAME);
-#endif
-  // The surface under the stage, for its shadow (and the room's light).
-  // Raycast is offered only to apps declaring USE_SCENE, on Quest 3 and 3S;
-  // on whether the shadow is or not, so it can be turned on as the game runs
-  // (aurora_xr_set_stage_shadow). AURORA_XR_RAYCAST=0 leaves it off,
-  // AURORA_XR_LOCAL_FLOOR=0 the floor that stands in for it.
-  B.hasEnvRaycastExt &= B.hasFutureExt && env_flag("AURORA_XR_RAYCAST", true);
-  if (B.hasEnvRaycastExt) {
-    exts.push_back(XR_EXT_FUTURE_EXTENSION_NAME);
-    exts.push_back(XR_META_ENVIRONMENT_RAYCAST_EXTENSION_NAME);
-  }
-#ifdef XR_META_environment_depth
-  // The room capture's depth (AURORA_XR_ROOM_DEPTH=0 leaves it out: room_depth_frame).
-  B.hasEnvDepthExt &= env_flag("AURORA_XR_ROOM_DEPTH", true);
-  if (B.hasEnvDepthExt)
-    exts.push_back(XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME);
-#endif
+  // The floor stands in for the surface under the stage (its shadow);
+  // AURORA_XR_LOCAL_FLOOR=0 leaves it off.
   B.hasLocalFloorExt &= env_flag("AURORA_XR_LOCAL_FLOOR", true);
   if (B.hasLocalFloorExt)
     exts.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
-  // The room's grade by colour LUT; without it, brightness, contrast and
-  // saturation (AURORA_XR_GRADE_LUT=0 forces those, AURORA_XR_GRADE=0 none).
-  B.hasColorLutExt &= B.hasPassthroughExt && grade_wanted() &&
-                      env_float("AURORA_XR_GRADE_LUT", 16.f) >= 2.f;
-  if (B.hasColorLutExt)
-    exts.push_back(XR_META_PASSTHROUGH_COLOR_LUT_EXTENSION_NAME);
-  // The stage spot kept in the room across launches (offered to apps
-  // declaring USE_ANCHOR_API): off, AURORA_XR_ANCHORS=1 turns it on. Off, a
-  // placement lasts the launch, and a recenter's own report keeps the stage
-  // in its place in the room (spot_recentered).
-  const bool anchorExts = B.hasSpatialEntityExt && B.hasSpacePersistenceExt && B.hasSpaceDiscoveryExt &&
-                          env_flag("AURORA_XR_ANCHORS", false);
-  B.hasSpatialEntityExt &= anchorExts;
-  B.hasSpacePersistenceExt &= anchorExts;
-  B.hasSpaceDiscoveryExt &= anchorExts;
-  if (anchorExts) {
-    exts.push_back(XR_FB_SPATIAL_ENTITY_EXTENSION_NAME);
-    exts.push_back(XR_META_SPATIAL_ENTITY_PERSISTENCE_EXTENSION_NAME);
-    exts.push_back(XR_META_SPATIAL_ENTITY_DISCOVERY_EXTENSION_NAME);
-  }
   XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
 #ifdef __ANDROID__
   exts.push_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
@@ -952,10 +817,8 @@ bool create_instance() {
 
   XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
   XR_TRY(xrGetInstanceProperties(B.instance, &ip));
-  Log.info("XR probe: OpenXR runtime: {} {}.{}.{} (XR_FB_passthrough {})", ip.runtimeName,
-           XR_VERSION_MAJOR(ip.runtimeVersion),
-           XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion),
-           B.hasPassthroughExt ? "available" : "absent");
+  Log.info("XR probe: OpenXR runtime: {} {}.{}.{}", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
+           XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion));
 
   XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};
   si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
@@ -986,41 +849,12 @@ bool create_instance() {
   }
   {
     XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
-    XrSystemEnvironmentRaycastPropertiesMETA raycast{XR_TYPE_SYSTEM_ENVIRONMENT_RAYCAST_PROPERTIES_META};
-    XrSystemPassthroughColorLutPropertiesMETA lut{XR_TYPE_SYSTEM_PASSTHROUGH_COLOR_LUT_PROPERTIES_META};
-    if (B.hasEnvRaycastExt) {
-      raycast.next = sp.next;
-      sp.next = &raycast;
-    }
-#ifdef XR_META_environment_depth
-    XrSystemEnvironmentDepthPropertiesMETA depth{XR_TYPE_SYSTEM_ENVIRONMENT_DEPTH_PROPERTIES_META};
-    if (B.hasEnvDepthExt) {
-      depth.next = sp.next;
-      sp.next = &depth;
-    }
-#endif
-    if (B.hasColorLutExt) {
-      lut.next = sp.next;
-      sp.next = &lut;
-    }
-    if (XR_SUCCEEDED(xrGetSystemProperties(B.instance, B.systemId, &sp))) {
+    if (XR_SUCCEEDED(xrGetSystemProperties(B.instance, B.systemId, &sp)))
       B.maxLayers = std::max<uint32_t>(sp.graphicsProperties.maxLayerCount, 1);
-      B.envRaycast = B.hasEnvRaycastExt && raycast.supportsEnvironmentRaycast;
-      B.maxLutResolution = B.hasColorLutExt ? lut.maxColorLutResolution : 0;
-#ifdef XR_META_environment_depth
-      B.envDepth = B.hasEnvDepthExt && depth.supportsEnvironmentDepth;
-      if (B.hasEnvDepthExt)
-        Log.info("Environment depth: {}, hand removal {}", depth.supportsEnvironmentDepth ? "supported" : "unsupported",
-                 depth.supportsHandRemoval ? "supported" : "unsupported");
-#endif
-    }
     Log.info("XR probe: System {} (vendor {:#x}): at most {} composition layers a frame, swapchain images up to "
-             "{}x{}; environment raycast {}, local floor {}, passthrough colour LUTs {}",
+             "{}x{}; local floor {}",
              sp.systemName, sp.vendorId, B.maxLayers, sp.graphicsProperties.maxSwapchainImageWidth,
-             sp.graphicsProperties.maxSwapchainImageHeight,
-             B.envRaycast ? "available" : B.hasEnvRaycastExt ? "offered but unsupported" : "not offered",
-             B.hasLocalFloorExt ? "available" : "not offered",
-             B.maxLutResolution > 0 ? fmt::format("up to {}^3", B.maxLutResolution) : std::string{"unavailable"});
+             sp.graphicsProperties.maxSwapchainImageHeight, B.hasLocalFloorExt ? "available" : "not offered");
   }
   {
     // XR probe: the view configurations, the stereo one's sizes per eye
@@ -1080,22 +914,6 @@ bool create_instance() {
       Log.warn("XR_FB_space_warp offered without a motion vector size; SpaceWarp off");
     }
   }
-  if (B.hasPassthroughExt) {
-    B.createPassthrough = xr_proc<PFN_xrCreatePassthroughFB>("xrCreatePassthroughFB");
-    B.destroyPassthrough = xr_proc<PFN_xrDestroyPassthroughFB>("xrDestroyPassthroughFB");
-    B.createPassthroughLayer = xr_proc<PFN_xrCreatePassthroughLayerFB>("xrCreatePassthroughLayerFB");
-    B.destroyPassthroughLayer = xr_proc<PFN_xrDestroyPassthroughLayerFB>("xrDestroyPassthroughLayerFB");
-    B.startPassthrough = xr_proc<PFN_xrPassthroughStartFB>("xrPassthroughStartFB");
-    B.pausePassthrough = xr_proc<PFN_xrPassthroughPauseFB>("xrPassthroughPauseFB");
-    B.setPassthroughStyle = xr_proc<PFN_xrPassthroughLayerSetStyleFB>("xrPassthroughLayerSetStyleFB");
-  }
-  if (B.hasColorLutExt) {
-    B.createColorLut = xr_proc<PFN_xrCreatePassthroughColorLutMETA>("xrCreatePassthroughColorLutMETA");
-    B.destroyColorLut = xr_proc<PFN_xrDestroyPassthroughColorLutMETA>("xrDestroyPassthroughColorLutMETA");
-    B.updateColorLut = xr_proc<PFN_xrUpdatePassthroughColorLutMETA>("xrUpdatePassthroughColorLutMETA");
-    if (!B.createColorLut || !B.destroyColorLut)
-      B.maxLutResolution = 0;
-  }
   if (B.hasRefreshRateExt) {
     B.enumerateRefreshRates = xr_proc<PFN_xrEnumerateDisplayRefreshRatesFB>("xrEnumerateDisplayRefreshRatesFB");
     B.requestRefreshRate = xr_proc<PFN_xrRequestDisplayRefreshRateFB>("xrRequestDisplayRefreshRateFB");
@@ -1103,76 +921,11 @@ bool create_instance() {
   }
   if (B.hasPerfSettingsExt)
     B.setPerformanceLevel = xr_proc<PFN_xrPerfSettingsSetPerformanceLevelEXT>("xrPerfSettingsSetPerformanceLevelEXT");
-#ifdef XR_META_performance_metrics
-  if (B.hasPerfMetricsExt) {
-    B.setPerfMetricsState = xr_proc<PFN_xrSetPerformanceMetricsStateMETA>("xrSetPerformanceMetricsStateMETA");
-    B.queryPerfMetric = xr_proc<PFN_xrQueryPerformanceMetricsCounterMETA>("xrQueryPerformanceMetricsCounterMETA");
-    auto enumerate =
-        xr_proc<PFN_xrEnumeratePerformanceMetricsCounterPathsMETA>("xrEnumeratePerformanceMetricsCounterPathsMETA");
-    uint32_t count = 0;
-    std::vector<XrPath> paths;
-    if (enumerate && XR_SUCCEEDED(enumerate(B.instance, 0, &count, nullptr))) {
-      paths.resize(count);
-      enumerate(B.instance, count, &count, paths.data());
-    }
-    std::string list;
-    for (XrPath path : paths) {
-      char name[XR_MAX_PATH_LENGTH];
-      uint32_t len = 0;
-      if (XR_FAILED(xrPathToString(B.instance, path, sizeof name, &len, name)))
-        continue;
-      list += fmt::format("{}{}", list.empty() ? "" : ", ", name);
-      if (std::strstr(name, "compositor") && std::strstr(name, "gpu"))
-        B.compositorGpuPath = path;
-    }
-    Log.info("XR_META_performance_metrics counters: {}", list.empty() ? "none" : list);
-  }
-#endif
   if (B.hasHandTrackingExt) {
     B.createHandTracker = xr_proc<PFN_xrCreateHandTrackerEXT>("xrCreateHandTrackerEXT");
     B.destroyHandTracker = xr_proc<PFN_xrDestroyHandTrackerEXT>("xrDestroyHandTrackerEXT");
     B.locateHandJoints = xr_proc<PFN_xrLocateHandJointsEXT>("xrLocateHandJointsEXT");
   }
-  if (B.envRaycast) {
-    B.createRaycasterAsync =
-        xr_proc<PFN_xrCreateEnvironmentRaycasterAsyncMETA>("xrCreateEnvironmentRaycasterAsyncMETA");
-    B.createRaycasterComplete =
-        xr_proc<PFN_xrCreateEnvironmentRaycasterCompleteMETA>("xrCreateEnvironmentRaycasterCompleteMETA");
-    B.destroyRaycaster = xr_proc<PFN_xrDestroyEnvironmentRaycasterMETA>("xrDestroyEnvironmentRaycasterMETA");
-    B.performRaycast = xr_proc<PFN_xrPerformEnvironmentRaycastMETA>("xrPerformEnvironmentRaycastMETA");
-    B.pollFuture = xr_proc<PFN_xrPollFutureEXT>("xrPollFutureEXT");
-    B.cancelFuture = xr_proc<PFN_xrCancelFutureEXT>("xrCancelFutureEXT");
-    B.envRaycast = B.createRaycasterAsync && B.createRaycasterComplete && B.destroyRaycaster && B.performRaycast &&
-                   B.pollFuture;
-  }
-#ifdef XR_META_boundary_visibility
-  if (B.hasBoundaryVisibilityExt)
-    B.requestBoundaryVisibility = xr_proc<PFN_xrRequestBoundaryVisibilityMETA>("xrRequestBoundaryVisibilityMETA");
-  Log.info("XR_META_boundary_visibility {}", B.requestBoundaryVisibility ? "available" : "unavailable");
-#endif
-  if (B.hasSpatialEntityExt) {
-    XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
-    XrSystemSpatialEntityPropertiesFB se{XR_TYPE_SYSTEM_SPATIAL_ENTITY_PROPERTIES_FB};
-    XrSystemSpacePersistencePropertiesMETA sv{XR_TYPE_SYSTEM_SPACE_PERSISTENCE_PROPERTIES_META};
-    XrSystemSpaceDiscoveryPropertiesMETA sd{XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META};
-    sp.next = &se;
-    se.next = &sv;
-    sv.next = &sd;
-    const bool can = XR_SUCCEEDED(xrGetSystemProperties(B.instance, B.systemId, &sp)) && se.supportsSpatialEntity &&
-                     sv.supportsSpacePersistence && sd.supportsSpaceDiscovery;
-    B.createSpatialAnchor = xr_proc<PFN_xrCreateSpatialAnchorFB>("xrCreateSpatialAnchorFB");
-    B.setComponentStatus = xr_proc<PFN_xrSetSpaceComponentStatusFB>("xrSetSpaceComponentStatusFB");
-    B.getComponentStatus = xr_proc<PFN_xrGetSpaceComponentStatusFB>("xrGetSpaceComponentStatusFB");
-    B.saveSpaces = xr_proc<PFN_xrSaveSpacesMETA>("xrSaveSpacesMETA");
-    B.eraseSpaces = xr_proc<PFN_xrEraseSpacesMETA>("xrEraseSpacesMETA");
-    B.discoverSpaces = xr_proc<PFN_xrDiscoverSpacesMETA>("xrDiscoverSpacesMETA");
-    B.retrieveDiscovery = xr_proc<PFN_xrRetrieveSpaceDiscoveryResultsMETA>("xrRetrieveSpaceDiscoveryResultsMETA");
-    B.anchors = can && B.createSpatialAnchor && B.setComponentStatus && B.getComponentStatus && B.saveSpaces &&
-                B.eraseSpaces && B.discoverSpaces && B.retrieveDiscovery;
-  }
-  Log.info("Spatial anchors for the stage spot: {}", B.anchors ? "available"
-                                                   : B.hasSpatialEntityExt ? "offered but unsupported"
-                                                                           : "not offered (USE_ANCHOR_API?)");
   return true;
 }
 
@@ -2006,26 +1759,10 @@ bool create_session() {
 #endif
   (void)offered;
 
-  if (B.createPassthrough && B.createPassthroughLayer && env_flag("AURORA_XR_PASSTHROUGH", true)) {
-    XrPassthroughCreateInfoFB pci{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
-    pci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
-    if (XR_SUCCEEDED(B.createPassthrough(B.session, &pci, &B.passthrough))) {
-      XrPassthroughLayerCreateInfoFB lci{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
-      lci.passthrough = B.passthrough;
-      lci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
-      lci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
-      if (XR_FAILED(B.createPassthroughLayer(B.session, &lci, &B.passthroughLayer)))
-        B.passthroughLayer = XR_NULL_HANDLE;
-      B.passthroughRunning = true;
-    } else {
-      B.passthrough = XR_NULL_HANDLE;
-    }
-  }
-  Log.info("Swapchains: screen {}x{}, 3D {}x{} (two {}x{} eyes, format {}), HUD {}x{} (format {}), passthrough {}",
+  Log.info("Swapchains: screen {}x{}, 3D {}x{} (two {}x{} eyes, format {}), HUD {}x{} (format {})",
            g_streams[kScreen].width, g_streams[kScreen].height, g_streams[kStereo].width, g_streams[kStereo].height,
            g_multiview ? g_streams[kStereo].width : g_streams[kStereo].width / 2, g_streams[kStereo].height,
-           g_streams[kStereo].swapFormat,
-           g_streams[kHud].width, g_streams[kHud].height, B.swapFormat, B.passthroughLayer ? "on" : "off");
+           g_streams[kStereo].swapFormat, g_streams[kHud].width, g_streams[kHud].height, B.swapFormat);
   return true;
 }
 
@@ -2077,17 +1814,15 @@ void dump_ab(Stream& st) {
   st.dumpBAt = st.releases + 3;
 }
 
-// ---------------------------------------------------------------- XR thread: controller input
+// ---------------------------------------------------------------- XR thread: hand input
 //
-// Touch controllers as a GameCube pad (port 1):
-//   left stick -> control stick     right stick -> C-stick
-//   A / B (right) -> A / B          X / Y (left) -> X / Y
-//   left / right trigger -> analog L / R (digital past 90%)
-//   either grip -> Z                left menu button -> Start
-// In a fight the game's own mapping (PADSetFightMapping) takes each input,
-// the grips and stick clicks apart, instead (aurora_xr_get_pad).
-// While a fight is paused the grips grab the arena instead (Z would retry the
-// match in some modes), and each controller shows a laser.
+// Android XR glasses have hands and Bluetooth gamepads, no motion
+// controllers: the game's pad is the gamepad (SDL), and the XR layer only
+// points and grabs. Each hand's aim pose and grab come from
+// XR_EXT_hand_interaction (or khr/simple_controller where a runtime reports
+// bare hands that way); XR_EXT_hand_tracking's joints, where tracked, take
+// over (locate_hands). While a fight is paused each hand shows a laser and
+// grabs the arena.
 
 bool create_action(XrAction& action, const char* name, const char* localized, XrActionType type) {
   XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
@@ -2123,63 +1858,17 @@ bool create_input() {
   std::strncpy(asi.actionSetName, "gamecube", XR_MAX_ACTION_SET_NAME_SIZE - 1);
   std::strncpy(asi.localizedActionSetName, "GameCube controller", XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
   XR_TRY(xrCreateActionSet(B.instance, &asi, &B.actionSet));
-  if (!create_action(B.stickMain, "control_stick", "Control stick", XR_ACTION_TYPE_VECTOR2F_INPUT) ||
-      !create_action(B.stickC, "c_stick", "C-stick", XR_ACTION_TYPE_VECTOR2F_INPUT) ||
-      !create_action(B.btnA, "a", "A", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.btnB, "b", "B", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.btnX, "x", "X", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.btnY, "y", "Y", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.gripBtn[0], "z_left", "Left grip", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.gripBtn[1], "z_right", "Right grip", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.stickClick[0], "stick_click_left", "Left stick click", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.stickClick[1], "stick_click_right", "Right stick click", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.btnStart, "start", "Start", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
-      !create_action(B.trigL, "l", "L", XR_ACTION_TYPE_FLOAT_INPUT) ||
-      !create_action(B.trigR, "r", "R", XR_ACTION_TYPE_FLOAT_INPUT) ||
-      !create_action(B.aim[0], "aim_left", "Left pointer", XR_ACTION_TYPE_POSE_INPUT) ||
+  if (!create_action(B.aim[0], "aim_left", "Left pointer", XR_ACTION_TYPE_POSE_INPUT) ||
       !create_action(B.aim[1], "aim_right", "Right pointer", XR_ACTION_TYPE_POSE_INPUT) ||
       !create_action(B.grab[0], "grab_left", "Left grab", XR_ACTION_TYPE_FLOAT_INPUT) ||
       !create_action(B.grab[1], "grab_right", "Right grab", XR_ACTION_TYPE_FLOAT_INPUT))
     return false;
 
-  std::vector<std::pair<XrAction, const char*>> touchBindings{
-      {B.stickMain, "/user/hand/left/input/thumbstick"},
-      {B.stickC, "/user/hand/right/input/thumbstick"},
-      {B.btnA, "/user/hand/right/input/a/click"},
-      {B.btnB, "/user/hand/right/input/b/click"},
-      {B.btnX, "/user/hand/left/input/x/click"},
-      {B.btnY, "/user/hand/left/input/y/click"},
-      {B.gripBtn[0], "/user/hand/left/input/squeeze/value"},
-      {B.gripBtn[1], "/user/hand/right/input/squeeze/value"},
-      {B.stickClick[0], "/user/hand/left/input/thumbstick/click"},
-      {B.stickClick[1], "/user/hand/right/input/thumbstick/click"},
-      {B.btnStart, "/user/hand/left/input/menu/click"},
-      {B.trigL, "/user/hand/left/input/trigger/value"},
-      {B.trigR, "/user/hand/right/input/trigger/value"},
-      {B.aim[0], "/user/hand/left/input/aim/pose"},
-      {B.aim[1], "/user/hand/right/input/aim/pose"},
-      {B.grab[0], "/user/hand/left/input/squeeze/value"},
-      {B.grab[1], "/user/hand/right/input/squeeze/value"},
-  };
-  // The game's rumble on both controllers' haptics. Suggested with the pad's
-  // bindings (a later suggestion for a profile replaces the earlier one), and
-  // the pad alone again if the runtime turns that down.
-  bool touch = false;
-  if (create_action(B.rumble, "rumble", "Rumble", XR_ACTION_TYPE_VIBRATION_OUTPUT)) {
-    auto withHaptics = touchBindings;
-    withHaptics.push_back({B.rumble, "/user/hand/left/output/haptic"});
-    withHaptics.push_back({B.rumble, "/user/hand/right/output/haptic"});
-    touch = suggest("/interaction_profiles/oculus/touch_controller", withHaptics);
-  }
-  if (!touch) {
-    B.rumble = XR_NULL_HANDLE;
-    Log.warn("Touch controller haptics not bound: no rumble");
-    touch = suggest("/interaction_profiles/oculus/touch_controller", touchBindings);
-  }
-  // Pointing and grabbing only, no pad buttons: the Quest reports bare
-  // hands as this profile, select being a pinch, and a pinch must grab,
-  // not press A or B. (Monado's keyboard/mouse controllers come through it
-  // too; the desktop keyboard plays the pad there.)
+  // Pointing and grabbing only, no pad buttons (the game's pad is a
+  // Bluetooth gamepad): a runtime that reports bare hands as this profile
+  // makes select a pinch, which must grab. (Monado's keyboard/mouse
+  // controllers come through it too; the desktop keyboard plays the pad
+  // there.)
   suggest("/interaction_profiles/khr/simple_controller", {
                                                              {B.aim[0], "/user/hand/left/input/aim/pose"},
                                                              {B.aim[1], "/user/hand/right/input/aim/pose"},
@@ -2189,8 +1878,7 @@ bool create_input() {
   // Bare hands as the runtime itself reads them (XR_EXT_hand_interaction):
   // the same pointing and pinch-to-grab, for a hand the joints don't give
   // (locate_hands prefers XR_EXT_hand_tracking's joints, which pinch, click
-  // and go Back themselves). The pinch isn't bound to the triggers, which
-  // are the pad's L and R, nor the grasp to the grips, which are Z.
+  // and go Back themselves).
   bool handInteraction = false;
   if (B.hasHandInteractionExt)
     handInteraction = suggest("/interaction_profiles/ext/hand_interaction_ext",
@@ -2210,8 +1898,7 @@ bool create_input() {
     asci.poseInActionSpace.orientation.w = 1.f;
     XR_TRY(xrCreateActionSpace(B.session, &asci, &B.aimSpace[h]));
   }
-  Log.info("Controller input ready ({}{})", touch ? "Touch controller bindings" : "simple controller only",
-           handInteraction ? ", hand interaction" : "");
+  Log.info("Controller input ready (simple controller{})", handInteraction ? ", hand interaction" : "");
   return true;
 }
 
@@ -2277,13 +1964,6 @@ void note_hands_seen(bool tracked, bool pointer) {
   }
 }
 
-bool action_bool(XrAction a) {
-  XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
-  gi.action = a;
-  XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
-  return XR_SUCCEEDED(xrGetActionStateBoolean(B.session, &gi, &st)) && st.isActive && st.currentState;
-}
-
 float action_float(XrAction a) {
   XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
   gi.action = a;
@@ -2291,55 +1971,12 @@ float action_float(XrAction a) {
   return XR_SUCCEEDED(xrGetActionStateFloat(B.session, &gi, &st)) && st.isActive ? st.currentState : 0.f;
 }
 
-XrVector2f action_vec2(XrAction a) {
-  XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
-  gi.action = a;
-  XrActionStateVector2f st{XR_TYPE_ACTION_STATE_VECTOR2F};
-  if (XR_SUCCEEDED(xrGetActionStateVector2f(B.session, &gi, &st)) && st.isActive)
-    return st.currentState;
-  return {0.f, 0.f};
-}
-
-s8 to_axis(float v) { return static_cast<s8>(std::lround(std::clamp(v, -1.f, 1.f) * 127.f)); }
-
-// The game's rumble on the controllers (XR thread, after xrSyncActions). A
-// GameCube motor is on or off, with no length, so while it is on each
-// controller gets a vibration that outlasts the next display frame and is
-// renewed before it ends; off stops it at once. AURORA_XR_RUMBLE is the
-// strength, 0..1 (0 turns it off).
-void update_rumble(bool focused) {
-  using namespace std::chrono;
-  static const float amplitude = std::clamp(env_float("AURORA_XR_RUMBLE", 0.7f), 0.f, 1.f);
-  static bool on = false;
-  static steady_clock::time_point renewed{};
-  // The runtime stops haptics itself when the session loses focus.
-  if (!focused) {
-    on = false;
-    return;
-  }
-  if (B.rumble == XR_NULL_HANDLE)
-    return;
-  XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
-  hi.action = B.rumble;
-  const bool want = g_rumbleWanted.load(std::memory_order_relaxed) && amplitude > 0.f;
-  const auto now = steady_clock::now();
-  if (want && (!on || now - renewed >= 100ms)) {
-    XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
-    v.duration = duration_cast<nanoseconds>(200ms).count();
-    v.frequency = XR_FREQUENCY_UNSPECIFIED;
-    v.amplitude = amplitude;
-    xrApplyHapticFeedback(B.session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&v));
-    on = true;
-    renewed = now;
-  } else if (!want && on) {
-    xrStopHapticFeedback(B.session, &hi);
-    on = false;
-  }
-}
-
+// The hands' actions, synced each frame (XR thread). The pad it publishes
+// (aurora_xr_get_pad) is neutral: Android XR glasses have no controller
+// buttons (the game's pad is a Bluetooth gamepad), but the game merges this
+// one as it always has while the session is focused.
 void update_input() {
   if (!B.actionSet || !B.focused) {
-    update_rumble(false);
     std::lock_guard lock{g_padMutex};
     g_padValid = false;
     return;
@@ -2350,35 +1987,7 @@ void update_input() {
   sync.activeActionSets = &active;
   if (XR_FAILED(xrSyncActions(B.session, &sync)))
     return;
-  update_rumble(true);
-  PADFightRaw raw{};
-  const XrVector2f main = action_vec2(B.stickMain);
-  const XrVector2f c = action_vec2(B.stickC);
-  B.stickY = {main.y, c.y};
-  // A controller dragging the screen reels it in and out with its stick
-  // instead of steering the menu.
-  if (B.reelHand != 0)
-    raw.stick[0][0] = main.x, raw.stick[0][1] = main.y;
-  if (B.reelHand != 1)
-    raw.stick[1][0] = c.x, raw.stick[1][1] = c.y;
-  const float l = B.triggersClick ? 0.f : action_float(B.trigL);
-  const float r = B.triggersClick ? 0.f : action_float(B.trigR);
-  raw.analog[0] = static_cast<u8>(std::lround(std::clamp(l, 0.f, 1.f) * 255.f));
-  raw.analog[1] = static_cast<u8>(std::lround(std::clamp(r, 0.f, 1.f) * 255.f));
-  const auto press = [&raw](bool on, int input) { raw.pressed |= on ? 1u << input : 0u; };
-  press(action_bool(B.btnA), PAD_FIGHT_TOUCH_A);
-  press(action_bool(B.btnB), PAD_FIGHT_TOUCH_B);
-  press(action_bool(B.btnX), PAD_FIGHT_TOUCH_X);
-  press(action_bool(B.btnY), PAD_FIGHT_TOUCH_Y);
-  press(!B.pointerMode && action_bool(B.gripBtn[0]), PAD_FIGHT_TOUCH_LEFT_GRIP);
-  press(!B.pointerMode && action_bool(B.gripBtn[1]), PAD_FIGHT_TOUCH_RIGHT_GRIP);
-  press(action_bool(B.stickClick[0]), PAD_FIGHT_LEFT_STICK_CLICK);
-  press(action_bool(B.stickClick[1]), PAD_FIGHT_RIGHT_STICK_CLICK);
-  press(l > 0.9f, PAD_FIGHT_LEFT_TRIGGER);
-  press(r > 0.9f, PAD_FIGHT_RIGHT_TRIGGER);
-  raw.start = action_bool(B.btnStart);
   std::lock_guard lock{g_padMutex};
-  g_touchRaw = raw;
   g_padValid = true;
 }
 
@@ -3695,22 +3304,7 @@ struct ScreenPose {
 };
 ScreenPose g_screen;
 bool g_screenInit = false;
-bool g_screenMoved = false; // the player has moved or sized it (a grab): the room survey leaves it be
-// How wide the screen looks (its half width over its distance from the
-// eyes): what room_fit sizes it to. The player's own from their last grab;
-// 36 degrees across before one (what the user sized it to on 2026-10-18,
-// 0.73 m at 1.12 m, from the first fit's 48). Written by the XR thread, read
-// by the surface worker.
-std::atomic<float> g_screenTan{0.325f};
-// The room survey's screen (room_survey_apply), glided to over 0.8 s.
-struct ScreenGlide {
-  bool on = false;
-  ScreenPose from, to;
-  int64_t startNs = 0;
-} g_screenGlide;
 constexpr float kMinScreenWidth = 0.4f, kMaxScreenWidth = 8.f;
-// One controller's reach along its laser while dragging the screen.
-constexpr float kMinScreenDist = 0.3f, kMaxScreenDist = 10.f;
 
 ScreenPose& screen_pose() {
   if (!g_screenInit) {
@@ -3830,7 +3424,7 @@ struct Hand {
   float u = 0.f, v = 0.f;
   bool clicking = false;
   bool backing = false; // pressing the Back button
-  // The room grade panel (paused fights): the laser is on it, or this hand
+  // The dev tools panel (paused fights): the laser is on it, or this hand
   // drags one of its sliders; then the arena isn't grabbed. Meters along the
   // laser to the panel.
   bool onPanel = false;
@@ -3938,12 +3532,11 @@ void locate_hands(XrTime time) {
       }
       const float grip = action_float(B.grab[h]);
       hand.held = hand.held ? grip > 0.35f : grip > 0.65f;
-      const float trigger = action_float(h == 0 ? B.trigL : B.trigR);
-      hand.sel = hand.sel ? trigger > 0.35f : trigger > 0.65f;
-      // XR_EXT_hand_interaction's hands (no joints, no controller) have no
-      // trigger: the pinch that grabs also clicks.
-      if (B.hasHandInteractionExt && !B.touchCurrent) {
-        hand.sel = hand.sel || hand.held;
+      // No trigger on bare hands: with XR_EXT_hand_interaction's hands (no
+      // joints) the pinch that grabs also clicks.
+      hand.sel = false;
+      if (B.hasHandInteractionExt) {
+        hand.sel = hand.held;
         // Joints lost mid-pinch: the same pinch carrying on, not a new press.
         if (wasTracked && hand.wasHeld)
           hand.wasSel = hand.sel;
@@ -3964,13 +3557,14 @@ void end_grab() {
   G.twoHands = false;
   if (G.target == Target::Screen) {
     const ScreenPose& s = screen_pose();
-    g_screenMoved = true;
-    g_screenGlide.on = false;
+    // How wide it looks: its half width over its distance from the eyes
+    // (the last such while the head is too near to tell).
+    static float screenTan = 0.325f;
     const float d = std::hypot(s.pos.x - B.head.x, s.pos.z - B.head.z);
     if (d > 0.2f)
-      g_screenTan = std::clamp(0.5f * s.width / d, 0.1f, 1.f);
+      screenTan = std::clamp(0.5f * s.width / d, 0.1f, 1.f);
     Log.info("Screen placed at {:.2f},{:.2f},{:.2f}, width {:.2f} m ({:.0f} degrees across)", s.pos.x, s.pos.y, s.pos.z,
-             s.width, 2.f * std::atan(g_screenTan.load()) * 57.2958f);
+             s.width, 2.f * std::atan(screenTan) * 57.2958f);
     return;
   }
   const ArenaPose a = arena_pose();
@@ -4021,17 +3615,6 @@ void place_screen() {
   ScreenPose& s = screen_pose();
   if (G.oneHand >= 0) {
     const Hand& hand = G.hands[G.oneHand];
-    if (!hand.direct && !hand.tracked) {
-      // The stick reels it along the laser, about doubling the reach per
-      // second at full tilt.
-      static auto last = std::chrono::steady_clock::now();
-      const auto now = std::chrono::steady_clock::now();
-      const float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.05f);
-      last = now;
-      const float y = B.stickY[G.oneHand];
-      if (std::abs(y) > 0.2f)
-        G.dist = std::clamp(G.dist * std::exp(y * dt * 0.7f), kMinScreenDist, kMaxScreenDist);
-    }
     s.pos = drag_point(hand) + G.offset;
   } else {
     const XrVector3f lp = G.hands[0].touch, rp = G.hands[1].touch;
@@ -4112,7 +3695,6 @@ void update_screen(bool active) {
     if (hand.inside)
       hand.on = Hand::On::Bar;
   }
-  B.reelHand = -1;
   const auto down = [](const Hand& h) { return h.valid && (h.held || h.sel); };
   const auto pressed = [](const Hand& h) { return h.valid && ((h.held && !h.wasHeld) || (h.sel && !h.wasSel)); };
   // Clicks are the trigger's or a pinch's; a controller's grip only takes
@@ -4182,8 +3764,6 @@ void update_screen(bool active) {
   if (!update_holds(screen.pos))
     return;
   place_screen();
-  if (G.oneHand >= 0 && !G.hands[G.oneHand].direct && !G.hands[G.oneHand].tracked)
-    B.reelHand = G.oneHand;
 }
 
 // Per display frame. `active`: the target shows on the headset and can be
@@ -4213,7 +3793,6 @@ void update_grab(Target target, bool active) {
     hand.inside = hand.valid && in_grab_box(a, hand.touch);
     hand.hit = hand.valid && !hand.inside ? hit_arena(a, hand.origin, hand.dir) : -1.f;
   }
-  B.reelHand = -1;
   if (!active) {
     for (Hand& hand : G.hands)
       hand.engaged = false;
@@ -4631,22 +4210,23 @@ void build_pointer_layers(PointerLayers& out, bool onTargetOnly = false) {
 // ---------------------------------------------------------------- XR worker: the surface under the stage
 //
 // In mixed reality the stage casts a soft shadow on the real surface under it
-// (docs/xr-raycast-surface-plan.md): a quad layer between passthrough and the
-// 3D view, so it costs the eye pass nothing, the compositor keeps it on the
-// table at display rate, and the stage's own pixels cover it where it sits.
-// Where that surface is comes from XR_META_environment_raycast (Quest 3 and
-// 3S, with the spatial data permission, USE_SCENE): nine rays straight down
-// through the stage's footprint against the headset's live depth, filtered
-// for a level surface, for the player's own hands, and for agreement across
-// rays and over time. A worker thread owns the raycaster and casts only while
-// the stage is being placed (the hold before a fight, a grab in a pause, the
-// Place Stage scene), for half a second after it's let go, and for a second
-// when a stage appears without a hold (netplay, a stage change, a recenter);
-// then the estimate stays frozen for the fight. Nothing waits on it: the XR
-// thread only copies its snapshot as it builds the layers. Without the
-// raycaster (Quest 2 and Pro, the permission denied), the floor from
-// XR_EXT_local_floor stands in, and without either there is no shadow: one at
-// a guessed height would say the stage floats where it doesn't.
+// (docs/xr-raycast-surface-plan.md): a quad layer under the 3D view, so it
+// costs the eye pass nothing, the compositor keeps it in place at display
+// rate, and the stage's own pixels cover it where it sits. Where that surface
+// is comes from XR_EXT_local_floor's floor today. A worker thread measures it
+// only while the stage is being placed (the hold before a fight, a grab in a
+// pause, the Place Stage scene), for half a second after it's let go, and for
+// a second when a stage appears without a hold (netplay, a stage change, a
+// recenter); then the estimate stays frozen for the fight. Nothing waits on
+// it: the XR thread only copies its snapshot as it builds the layers. Without
+// the floor there is no shadow: one at a guessed height would say the stage
+// floats where it doesn't.
+//
+// A raycast backend (Android XR trackables or raycast, P2) plugs in where
+// surface_main measures: rays straight down through the stage's footprint
+// (SurfaceCast, kSurfaceGrid), their level hits clustered (surface_cluster),
+// agreement across rays and over time settling the estimate (surface_note,
+// surface_settled), logged by surface_log; the floor stays the fallback.
 //
 // The shadow's strength is a disc's ambient occlusion, R²/(R²+h²) for a
 // footprint of effective radius R at a gap h over the surface: dark when the
@@ -4654,13 +4234,13 @@ void build_pointer_layers(PointerLayers& out, bool onTargetOnly = false) {
 // It fades with how much of the footprint is over the surface (a stage
 // hanging off a table's edge), and widens with the gap.
 //
-// AURORA_XR_RAYCAST=0 leaves the raycaster off and AURORA_XR_LOCAL_FLOOR=0
-// the floor; AURORA_XR_SURFACE_SHADOW=0 hides the shadow while the surface is
-// still measured (blind A/B); AURORA_XR_SHADOW_ALPHA (0.7) is its opacity on
-// contact, AURORA_XR_SHADOW_SPREAD (0.5) how fast it widens with the gap.
-// AURORA_XR_SURFACE_LOG=1 logs the casts once a second while they run (ray
-// statuses, the consensus height, its spread and coverage, the shadow it
-// makes) and the rays' timing every 10 s.
+// AURORA_XR_LOCAL_FLOOR=0 leaves the floor off; AURORA_XR_SURFACE_SHADOW=0
+// hides the shadow while the surface is still measured (blind A/B);
+// AURORA_XR_SHADOW_ALPHA (0.7) is its opacity on contact,
+// AURORA_XR_SHADOW_SPREAD (0.5) how fast it widens with the gap.
+// AURORA_XR_SURFACE_LOG=1 logs a raycast backend's casts once a second while
+// they run (ray statuses, the consensus height, its spread and coverage, the
+// shadow it makes) and the rays' timing every 10 s.
 
 constexpr int64_t kMsNs = 1000000;
 
@@ -4705,55 +4285,17 @@ const char* surface_state_name(SurfaceEstimate::State s) {
   return s == SurfaceEstimate::State::Unknown ? "unknown" : s == SurfaceEstimate::State::Known ? "known" : "frozen";
 }
 
-// What the room survey found (room_survey_*): a desk or table in front of
-// and below the eyes, the floor, and how far the room is clear ahead.
-// Heights in LOCAL; distances level from the head, meters.
-struct RoomSurvey {
-  enum class Kind { Unknown, Desk, Couch, Room };
-  bool done = false;
-  Kind kind = Kind::Unknown;
-  bool desk = false, floor = false;
-  float deskY = 0.f, deskNear = 0.f, deskFar = 0.f; // its height, and its near and far reach
-  float floorY = 0.f;
-  float clearance = -1.f; // to the nearest wall or obstacle ahead; -1: unknown; kRoomReach: open
-  float far = -1.f;       // to the farthest wall ahead (kRoomReach: open; -1: unknown)
-  float headY = 0.f, yaw = 0.f;
-  XrVector3f head{};
-  int rays = 0, informed = 0, points = 0;
-  // Where the stage and the screen fit (room_fit), when the room was seen.
-  bool fitted = false;
-  float stageDist = 0.f, stageY = 0.f, stageScale = 0.f; // ahead of the head along LOCAL -z
-  bool screenFitted = false;
-  float screenDist = 0.f, screenWidth = 0.f; // ahead along the head's yaw
-};
-const char* room_kind_name(RoomSurvey::Kind k) {
-  return k == RoomSurvey::Kind::Desk ? "desk" : k == RoomSurvey::Kind::Couch ? "couch" : k == RoomSurvey::Kind::Room ? "room" : "unknown";
-}
-
-// The room survey (raycasts) choosing where stages and the screen start: off
-// for now, AURORA_XR_ROOM_SURVEY=1 turns it on. Its fits were often awkward to
-// work with, and Place Stage now sets where every stage starts; off, stages
-// start at the arena's default (0.7 m ahead, 0.25 m under the eyes, 0.0035 m
-// a unit: between the placing cards and their legend) and the screen at its
-// own. The stage shadow's surface casts don't depend on it.
-constexpr bool kRoomSurveyDefault = false;
-
 // Between the XR thread (and the game's setters) and the worker.
 struct SurfaceShared {
   std::mutex mutex;
   std::condition_variable cv;
   SurfaceEstimate estimate;         // the worker's latest
-  bool surveyWanted = false;        // a room survey: cast from the head until it's done
-  bool surveyFresh = false;         // start it over: what it found so far is gone (room_resurvey)
-  XrPosef head{{0.f, 0.f, 0.f, 1.f}, {}};
-  bool headValid = false;
-  RoomSurvey survey;                // the worker's, once done
   bool placing = false;             // the stage is being placed: cast all along
   int64_t burstUntilNs = 0;         // cast until then (monotonic_ns)
   bool reset = false;               // forget the estimate first (another stage, a recenter)
   bool stop = false;
   XrTime displayTime = 0;           // the latest predicted display time, for the rays
-  std::array<XrVector3f, 2> hands{}; // each hand's or controller's touch point
+  std::array<XrVector3f, 2> hands{}; // each hand's touch point (a raycast backend leaves out rays under them)
   std::array<bool, 2> handValid{};
 };
 SurfaceShared g_surface;
@@ -4840,14 +4382,11 @@ bool locate_floor(XrTime time, float& y) {
 
 // The worker's own.
 struct SurfaceWorker {
+  // A raycast backend's state (P2): none yet, so Off.
   enum class Caster { Off, Creating, Ready, Declined, Unsupported, Failed };
   Caster caster = Caster::Off;
-  int captureCasting = 0;  // capture_casting's, last loop (for the log)
-  int64_t lightCastNs = 0; // light_cast's last
-  XrEnvironmentRaycasterMETA raycaster = XR_NULL_HANDLE;
-  XrFutureEXT future = XR_NULL_FUTURE_EXT;
   int64_t createNs = 0, lastCastNs = 0;
-  bool active = false, placing = false; // casting; for placing (else a burst)
+  bool active = false, placing = false; // measuring; for placing (else a burst)
   SurfaceEstimate est;
   float emaY = 0.f; // followed, the estimate moving only by 5 mm or more
   struct Candidate {
@@ -4865,75 +4404,6 @@ struct SurfaceWorker {
   int64_t lineNs = 0, timingNs = 0;
 };
 
-using Caster = SurfaceWorker::Caster;
-
-void raycaster_failed(SurfaceWorker& w, XrResult r) {
-  w.future = XR_NULL_FUTURE_EXT;
-  if (r == XR_ERROR_PERMISSION_INSUFFICIENT) {
-    w.caster = Caster::Declined;
-    Log.info("Environment raycast not allowed (the spatial data permission is off): no surface measured, the "
-             "floor stands in");
-  } else if (r == XR_ERROR_FEATURE_UNSUPPORTED) {
-    w.caster = Caster::Unsupported;
-    Log.info("Environment raycast unsupported here: the floor stands in");
-  } else {
-    w.caster = Caster::Failed;
-    Log.warn("Environment raycaster creation failed: XrResult {}; the floor stands in", static_cast<int>(r));
-  }
-}
-
-// Creates the raycaster without waiting: starts it, then polls its future.
-void raycaster_step(SurfaceWorker& w) {
-  if (w.caster == Caster::Off) {
-    XrEnvironmentRaycasterCreateInfoMETA ci{XR_TYPE_ENVIRONMENT_RAYCASTER_CREATE_INFO_META};
-    const XrResult r = B.createRaycasterAsync(B.session, &ci, &w.future);
-    if (XR_FAILED(r)) {
-      raycaster_failed(w, r);
-      return;
-    }
-    w.caster = Caster::Creating;
-    w.createNs = monotonic_ns();
-  }
-  if (w.caster != Caster::Creating)
-    return;
-  XrFuturePollInfoEXT pi{XR_TYPE_FUTURE_POLL_INFO_EXT};
-  pi.future = w.future;
-  XrFuturePollResultEXT pr{XR_TYPE_FUTURE_POLL_RESULT_EXT};
-  if (const XrResult r = B.pollFuture(B.instance, &pi, &pr); XR_FAILED(r)) {
-    raycaster_failed(w, r);
-    return;
-  }
-  if (pr.state != XR_FUTURE_STATE_READY_EXT)
-    return;
-  XrEnvironmentRaycasterCreateCompletionMETA done{XR_TYPE_ENVIRONMENT_RAYCASTER_CREATE_COMPLETION_META};
-  XrResult r = B.createRaycasterComplete(B.session, w.future, &done);
-  w.future = XR_NULL_FUTURE_EXT;
-  if (XR_SUCCEEDED(r))
-    r = done.futureResult;
-  if (XR_FAILED(r)) {
-    raycaster_failed(w, r);
-    return;
-  }
-  w.raycaster = done.environmentRaycaster;
-  w.caster = Caster::Ready;
-  w.lastCastNs = monotonic_ns();
-  Log.info("Environment raycaster ready after {} ms", (w.lastCastNs - w.createNs) / kMsNs);
-}
-
-void raycaster_destroy(SurfaceWorker& w) {
-  if (w.future != XR_NULL_FUTURE_EXT && B.cancelFuture) {
-    XrFutureCancelInfoEXT ci{XR_TYPE_FUTURE_CANCEL_INFO_EXT};
-    ci.future = w.future;
-    B.cancelFuture(B.instance, &ci);
-  }
-  w.future = XR_NULL_FUTURE_EXT;
-  if (w.raycaster)
-    B.destroyRaycaster(w.raycaster);
-  w.raycaster = XR_NULL_HANDLE;
-  if (w.caster == Caster::Creating || w.caster == Caster::Ready)
-    w.caster = Caster::Off;
-}
-
 // One cast: a grid of rays straight down, from just above the stage's
 // underside, across most of its footprint.
 struct SurfaceCast {
@@ -4943,80 +4413,43 @@ struct SurfaceCast {
 };
 
 constexpr int kSurfaceGrid = 3;            // rays across and deep
-constexpr float kSurfaceGridReach = 0.8f;  // of the footprint's half extents
-constexpr float kSurfaceRayLift = 0.1f;    // meters over the underside: a stage resting on the desk still sees it
-constexpr float kSurfaceRayReach = 2.5f;   // meters: a low stage's floor, not the storey below
+// A raycast backend's (P2): the grid's reach, of the footprint's half
+// extents; the rays' start, meters over the underside (a stage resting on
+// the desk still sees it); their reach, meters (a low stage's floor, not the
+// storey below).
+[[maybe_unused]] constexpr float kSurfaceGridReach = 0.8f;
+[[maybe_unused]] constexpr float kSurfaceRayLift = 0.1f;
+[[maybe_unused]] constexpr float kSurfaceRayReach = 2.5f;
 
-SurfaceCast cast_footprint(SurfaceWorker& w, const ArenaSnapshot& a, XrTime time,
-                           const std::array<XrVector3f, 2>& hands, const std::array<bool, 2>& handValid) {
+constexpr int kSurfaceRays = kSurfaceGrid * kSurfaceGrid;
+
+// A ray's level hit, for surface_cluster: its height, its row in the grid
+// (the middle row must find the surface), and whether the hit point is
+// behind something (its pose may be off).
+struct SurfaceHeight {
+  float y;
+  int row;
+  bool weak;
+};
+
+// The backend-neutral half of a cast: from a grid's level hits (`n` of
+// them, those under the player's hands already left out) and how many rays
+// saw nothing either way (`noInfo`: out of the sensors' view, or blocked),
+// the surface under the footprint, if any.
+[[maybe_unused]] SurfaceCast surface_cluster(const SurfaceWorker& w, std::array<SurfaceHeight, kSurfaceRays>& heights,
+                                             int n, int noInfo) {
   SurfaceCast out;
-  const Footprint& f = a.footprint;
-  const float cx = (f.xmin + f.xmax) * 0.5f, cz = (f.zmin + f.zmax) * 0.5f;
-  const float hx = (f.xmax - f.xmin) * 0.5f * kSurfaceGridReach, hz = (f.zmax - f.zmin) * 0.5f * kSurfaceGridReach;
-  XrEnvironmentRaycastFilterDistanceMETA reach{XR_TYPE_ENVIRONMENT_RAYCAST_FILTER_DISTANCE_META};
-  reach.maxDistance = kSurfaceRayReach;
-  const XrEnvironmentRaycastFilterBaseHeaderMETA* filters[] = {
-      reinterpret_cast<const XrEnvironmentRaycastFilterBaseHeaderMETA*>(&reach)};
-  struct Height {
-    float y;
-    int row;
-    bool weak; // the hit point is behind something: its pose may be off
-  };
-  constexpr int kRays = kSurfaceGrid * kSurfaceGrid;
-  std::array<Height, kRays> heights{};
-  int n = 0, noInfo = 0;
-  for (int row = 0; row < kSurfaceGrid; ++row)
-    for (int col = 0; col < kSurfaceGrid; ++col) {
-      XrVector3f origin = arena_point(a, cx + hx * static_cast<float>(col - 1), f.ybottom,
-                                      cz + hz * static_cast<float>(row - 1));
-      origin.y += kSurfaceRayLift;
-      XrEnvironmentRaycastHitGetInfoMETA gi{XR_TYPE_ENVIRONMENT_RAYCAST_HIT_GET_INFO_META};
-      gi.baseSpace = B.space;
-      gi.time = time;
-      gi.origin = origin;
-      gi.direction = {0.f, -1.f, 0.f};
-      gi.filterCount = 1;
-      gi.filters = filters;
-      XrEnvironmentRaycastHitMETA hit{XR_TYPE_ENVIRONMENT_RAYCAST_HIT_META};
-      const int64_t t0 = monotonic_ns();
-      const XrResult r = B.performRaycast(w.raycaster, &gi, &hit);
-      if (w.rayUs.size() < 8192)
-        w.rayUs.push_back(static_cast<float>(monotonic_ns() - t0) / 1e3f);
-      const int status = XR_SUCCEEDED(r) ? static_cast<int>(hit.status) : 0;
-      ++w.statuses[status >= 1 && status <= 6 ? status : 0];
-      if (status == 0 || hit.status == XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_POINT_OUTSIDE_OF_FOV_META ||
-          hit.status == XR_ENVIRONMENT_RAYCAST_HIT_STATUS_RAY_OCCLUDED_META) {
-        ++noInfo; // out of the depth cameras' view, or a hand in the way of it
-        continue;
-      }
-      if (hit.status != XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_META &&
-          hit.status != XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_POINT_OCCLUDED_META &&
-          hit.status != XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_INVALID_ORIENTATION_META)
-        continue; // nothing within reach
-      const XrVector3f p = hit.pose.position;
-      // Level within 15 degrees (the normal is +Z turned by the pose):
-      // cushions, laps and the sides of things are no surface to rest on.
-      if (hit.status != XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_INVALID_ORIENTATION_META &&
-          qrot(hit.pose.orientation, {0.f, 0.f, 1.f}).y < 0.966f)
-        continue;
-      // The player's own hand or controller under the stage, between the
-      // ray's start and what it hit.
-      bool hand = false;
-      for (int h = 0; h < 2; ++h)
-        hand |= handValid[h] && std::hypot(hands[h].x - origin.x, hands[h].z - origin.z) < 0.12f &&
-                hands[h].y > p.y && hands[h].y < origin.y;
-      if (!hand)
-        heights[n++] = {p.y, row, hit.status == XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_POINT_OCCLUDED_META};
-    }
-  if (noInfo * 2 >= kRays) {
+  if (noInfo * 2 >= kSurfaceRays) {
     out.blind = true;
     return out;
   }
   // Weak hits can keep an estimate alive, never start one.
   if (w.est.state == SurfaceEstimate::State::Unknown)
-    n = static_cast<int>(std::remove_if(heights.begin(), heights.begin() + n, [](const Height& h) { return h.weak; }) -
-                         heights.begin());
-  std::sort(heights.begin(), heights.begin() + n, [](const Height& l, const Height& r) { return l.y < r.y; });
+    n = static_cast<int>(
+        std::remove_if(heights.begin(), heights.begin() + n, [](const SurfaceHeight& h) { return h.weak; }) -
+        heights.begin());
+  std::sort(heights.begin(), heights.begin() + n,
+            [](const SurfaceHeight& l, const SurfaceHeight& r) { return l.y < r.y; });
   // The largest cluster within +-1.5 cm. On a tie the higher one: a lower
   // one only when it covers more rays (a box under one corner of the stage
   // shouldn't lift its whole shadow).
@@ -5036,7 +4469,7 @@ SurfaceCast cast_footprint(SurfaceWorker& w, const ArenaSnapshot& a, XrTime time
     return out;
   out.found = true;
   out.y = heights[first + count / 2].y;
-  out.coverage = static_cast<float>(count) / static_cast<float>(kRays);
+  out.coverage = static_cast<float>(count) / static_cast<float>(kSurfaceRays);
   return out;
 }
 
@@ -5074,7 +4507,8 @@ bool surface_settled(const std::deque<SurfaceWorker::Candidate>& recent, int64_t
   return true;
 }
 
-void surface_note(SurfaceWorker& w, const SurfaceCast& c, int64_t now, const ArenaSnapshot& a) {
+// A cast's outcome into the estimate (a raycast backend's).
+[[maybe_unused]] void surface_note(SurfaceWorker& w, const SurfaceCast& c, int64_t now, const ArenaSnapshot& a) {
   using State = SurfaceEstimate::State;
   ++w.casts;
   if (c.blind) {
@@ -5130,13 +4564,14 @@ void surface_publish(const SurfaceEstimate& e) {
   g_surface.estimate = e;
 }
 
-void surface_log(SurfaceWorker& w, int64_t now, const ArenaSnapshot& a) {
+// AURORA_XR_SURFACE_LOG=1 (a raycast backend's).
+[[maybe_unused]] void surface_log(SurfaceWorker& w, int64_t now, const ArenaSnapshot& a) {
   if (now - w.lineNs >= 1000 * kMsNs) {
     if (w.casts > 0) {
       const bool known = w.est.state != SurfaceEstimate::State::Unknown;
       const ShadowShape sh = shadow_shape(a, known ? w.est.y : w.lastY, known ? w.est.coverage : w.lastCoverage);
-      Log.info("Surface casts: {} in {:.1f} s ({} blind, {} without a surface); rays hit/no hit/hit occluded/out of "
-               "view/ray occluded/no normal/failed {}/{}/{}/{}/{}/{}/{}; last candidate y {:.3f} coverage {:.2f}; "
+      Log.info("Surface casts: {} in {:.1f} s ({} blind, {} without a surface); rays by status 1-6/failed "
+               "{}/{}/{}/{}/{}/{}/{}; last candidate y {:.3f} coverage {:.2f}; "
                "estimate {} y {:.3f} sigma {:.1f} mm coverage {:.2f}; gap {:.2f} m, R {:.2f} m, shadow {:.2f}",
                w.casts, static_cast<double>(now - w.lineNs) / 1e9, w.blind, w.none, w.statuses[1], w.statuses[2],
                w.statuses[3], w.statuses[4], w.statuses[5], w.statuses[6], w.statuses[0], w.lastY, w.lastCoverage,
@@ -5159,398 +4594,31 @@ void surface_log(SurfaceWorker& w, int64_t now, const ArenaSnapshot& a) {
   }
 }
 
-// ---------------------------------------------------------------- the room survey
-//
-// Where a stage and the screen start depends on how much room there is: at
-// a desk facing a monitor the stage is small and near, on a couch in a
-// living room it's farther out and larger. Once a launch, as soon as the
-// head is tracked, a fan of rays from the head (5 across, +-40 degrees, 6
-// from 10 degrees over level to 50 under) against the headset's depth, for
-// up to 6 s (the player looking about the menus fills it in). Every hit is
-// kept: room_fit puts the stage halfway to the farthest wall ahead, as large
-// as fills the view (at most about 74 degrees across), clear of everything
-// the rays found, and the screen farther out. Level hits a short way below
-// the eyes and within reach are a desk or table, the lowest level surface
-// (or XR_EXT_local_floor's floor) says seated or standing: the log's kind,
-// and the defaults when the rays saw too little to fit. The result seeds the
-// defaults the player hasn't set (room_survey_apply); every placement is
-// still theirs. AURORA_XR_ROOM_SURVEY=0: none.
-constexpr float kRoomReach = 5.f;
-// Ambient room capture's pace: a frame (RoomCapture skips the rest) and a
-// light_cast each 200 ms.
-constexpr int kCapAmbientMs = 200;
-struct RoomSamples {
-  struct Level {
-    float y, d;
-  };
-  std::vector<Level> level;
-  std::vector<float> walls;
-  struct Wall {
-    XrVector3f p;
-  };
-  std::vector<Wall> farWalls; // the forward rays' walls, where (the farthest is judged ahead of LOCAL -z)
-  std::vector<XrVector3f> points; // every hit (LOCAL), what the stage must stay clear of
-  int rays = 0, informed = 0, open = 0, passes = 0;
-  int64_t startNs = 0;
-};
-
-void room_cast(SurfaceWorker& w, RoomSamples& rs, const XrPosef& head, XrTime time) {
-  const XrVector3f fwd = qrot(head.orientation, {0.f, 0.f, -1.f});
-  const float yaw = std::atan2(-fwd.x, -fwd.z);
-  XrEnvironmentRaycastFilterDistanceMETA reach{XR_TYPE_ENVIRONMENT_RAYCAST_FILTER_DISTANCE_META};
-  reach.maxDistance = kRoomReach;
-  const XrEnvironmentRaycastFilterBaseHeaderMETA* filters[] = {
-      reinterpret_cast<const XrEnvironmentRaycastFilterBaseHeaderMETA*>(&reach)};
-  constexpr float kDeg = 3.14159265f / 180.f;
-  for (const float across : {-40.f, -20.f, 0.f, 20.f, 40.f})
-    for (const float down : {-10.f, 0.f, 10.f, 20.f, 35.f, 50.f}) {
-      const XrVector3f dir = rot_y({0.f, -std::sin(down * kDeg), -std::cos(down * kDeg)}, yaw + across * kDeg);
-      XrEnvironmentRaycastHitGetInfoMETA gi{XR_TYPE_ENVIRONMENT_RAYCAST_HIT_GET_INFO_META};
-      gi.baseSpace = B.space;
-      gi.time = time;
-      gi.origin = head.position;
-      gi.direction = dir;
-      gi.filterCount = 1;
-      gi.filters = filters;
-      XrEnvironmentRaycastHitMETA hit{XR_TYPE_ENVIRONMENT_RAYCAST_HIT_META};
-      const XrResult r = B.performRaycast(w.raycaster, &gi, &hit);
-      ++rs.rays;
-      if (XR_FAILED(r) || hit.status == XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_POINT_OUTSIDE_OF_FOV_META ||
-          hit.status == XR_ENVIRONMENT_RAYCAST_HIT_STATUS_RAY_OCCLUDED_META)
-        continue; // out of the depth cameras' view, or a hand in the way
-      ++rs.informed;
-      const bool forward = down <= 20.f;
-      if (hit.status != XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_META &&
-          hit.status != XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_POINT_OCCLUDED_META &&
-          hit.status != XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_INVALID_ORIENTATION_META) {
-        rs.open += forward ? 1 : 0; // nothing within reach
-        continue;
-      }
-      const XrVector3f p = hit.pose.position;
-      if (rs.points.size() < 6000)
-        rs.points.push_back(p);
-      if (hit.status == XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_INVALID_ORIENTATION_META)
-        continue; // where, but not which way it faces
-      const float d = std::hypot(p.x - head.position.x, p.z - head.position.z);
-      const float up = qrot(hit.pose.orientation, {0.f, 0.f, 1.f}).y;
-      if (up >= 0.94f && down > 0.f)
-        rs.level.push_back({p.y, d});
-      else if (up < 0.5f && forward) {
-        rs.walls.push_back(d);
-        rs.farWalls.push_back({p});
-      }
-    }
-  ++rs.passes;
-}
-
-// A box ahead of the eyes, in a frame turned to `yaw` (forward -z at 0):
-// `dist` to its center, `hx` and `hz` its half width and depth, `y0`-`y1`
-// its heights (LOCAL). Clear when no point the rays found is in it, or
-// between the eyes and it from `view0` up (what would cover what's watched
-// of it: a desk's edge may hide a stage's underside), with `margin` around.
-struct FitBox {
-  float dist, hx, hz, y0, y1, view0;
-};
-bool room_clear(const std::vector<XrVector3f>& points, const XrVector3f& eye, float yaw, const FitBox& b,
-                float margin) {
-  const XrVector3f fwd{-std::sin(yaw), 0.f, -std::cos(yaw)}, right{std::cos(yaw), 0.f, -std::sin(yaw)};
-  const float front = b.dist - b.hz;
-  for (const XrVector3f& p : points) {
-    const XrVector3f d = p - eye;
-    const float z = d.x * fwd.x + d.z * fwd.z, x = d.x * right.x + d.z * right.z;
-    if (z < 0.15f || z > b.dist + b.hz + margin)
-      continue; // the player's own hands and lap, or past it
-    if (z >= front - margin) {
-      if (std::abs(x) < b.hx + margin && p.y > b.y0 - margin && p.y < b.y1 + margin)
-        return false; // in it
-    } else {
-      // Between: inside the lines from the eyes to its front's edges.
-      const float k = z / front;
-      if (std::abs(x) < (b.hx + margin) * k && p.y > eye.y + (b.view0 - margin - eye.y) * k &&
-          p.y < eye.y + (b.y1 + margin - eye.y) * k)
-        return false;
-    }
-  }
-  return true;
-}
-
-// The stage's and the screen's defaults from what the rays found
-// (room_survey_apply's), in the user's terms: the stage halfway to the
-// farthest wall ahead (at most 2.4 m, at least 40 cm), as large as fills
-// the view (its playfield, 300 units across, at most about 74 degrees) and
-// no larger than 0.012 m a unit nor smaller than 0.0018, 13 degrees under
-// the eyes (where players put it: 0.36 m under at 1.6 m) and above whatever
-// it stands over (the box 50 units under its floor to 130 over, 70 deep);
-// brought in and shrunk until it and the view of it are clear of every hit
-// with 6 cm to spare, preferring the farthest spot that shows it within 10%
-// as large as the best. The screen: a little past halfway to that wall
-// (0.45-3 m; the user pulled the first fit's, 85% of the way, in to about
-// half), as wide to the eye as the player last made it (36 degrees before
-// that, g_screenTan), brought in until clear (in front of a monitor, then).
-void room_fit(const RoomSamples& rs, RoomSurvey& out) {
-  constexpr float kDeg = 3.14159265f / 180.f;
-  // The farthest wall ahead of LOCAL -z (within 40 degrees of it), the
-  // 90th percentile to leave out a stray far hit; open when the forward
-  // rays mostly reached nothing.
-  std::vector<float> ahead;
-  for (const auto& w : rs.farWalls) {
-    const float dx = w.p.x - out.head.x, dz = w.p.z - out.head.z;
-    if (-dz > 0.f && std::abs(std::atan2(dx, -dz)) < 40.f * kDeg)
-      ahead.push_back(-dz); // how far ahead, not along the ray
-  }
-  std::sort(ahead.begin(), ahead.end());
-  if (!ahead.empty() && rs.open * 4 < static_cast<int>(ahead.size()))
-    out.far = ahead[ahead.size() * 9 / 10];
-  else if (rs.open > 0)
-    out.far = kRoomReach;
-  out.points = static_cast<int>(rs.points.size());
-  if (out.far < 0.f || rs.points.size() < 40)
-    return;
-  // Level surfaces under a footprint: the stage stands clear above them.
-  const auto top_under = [&](const XrVector3f& c, float hx, float hz) {
-    float top = out.floor ? out.floorY : -1e9f;
-    for (const auto& l : rs.points) {
-      if (std::abs(l.x - c.x) < hx && std::abs(l.z - c.z) < hz && l.y < out.headY - 0.1f)
-        top = std::max(top, l.y);
-    }
-    return top;
-  };
-  const XrVector3f eye = out.head;
-  constexpr float kHalfW = 150.f, kBelow = 50.f, kAbove = 130.f, kHalfD = 35.f, kMargin = 0.06f;
-  const float tanView = std::tan(37.f * kDeg), tanDown = std::tan(13.f * kDeg);
-  const float ideal = std::clamp(out.far * 0.5f, 0.4f, 2.4f);
-  struct Cand {
-    float dist, y, scale;
-  };
-  std::vector<Cand> cands;
-  for (float dist = ideal; dist >= 0.4f - 1e-3f; dist -= 0.05f) {
-    for (float sc = std::min(dist * tanView / kHalfW, 0.012f); sc >= 0.0018f; sc *= 0.94f) {
-      const XrVector3f c{eye.x, 0.f, eye.z - dist};
-      float y = eye.y - dist * tanDown;
-      y = std::max(y, top_under(c, kHalfW * sc + kMargin, kHalfD * sc + kMargin) + kBelow * sc + kMargin + 0.01f);
-      if (y > eye.y - 0.05f)
-        continue; // over the eyes: smaller
-      const FitBox box{dist, kHalfW * sc, kHalfD * sc, y - kBelow * sc, y + kAbove * sc, y - 15.f * sc};
-      if (room_clear(rs.points, eye, 0.f, box, kMargin)) {
-        cands.push_back({dist, y, sc});
-        break;
-      }
-    }
-  }
-  if (!cands.empty()) {
-    float best = 0.f;
-    for (const Cand& c : cands)
-      best = std::max(best, c.scale / c.dist);
-    for (const Cand& c : cands) // farthest first
-      if (c.scale / c.dist >= best * 0.9f) {
-        out.fitted = true;
-        out.stageDist = c.dist;
-        out.stageY = c.y;
-        out.stageScale = c.scale;
-        break;
-      }
-  }
-  // The screen, along the head's yaw, at its own height (about the eyes').
-  const float tanScreen = g_screenTan.load();
-  for (float d = std::clamp(out.far * 0.55f, 0.45f, 3.f); d >= 0.45f - 1e-3f; d -= 0.05f) {
-    const float w = 2.f * d * tanScreen, h = w * 0.75f;
-    const FitBox box{d, w * 0.5f, 0.03f, eye.y - h * 0.5f, eye.y + h * 0.5f, eye.y - h * 0.5f};
-    if (room_clear(rs.points, eye, out.yaw, box, 0.05f)) {
-      out.screenFitted = true;
-      out.screenDist = d;
-      out.screenWidth = w;
-      break;
-    }
-  }
-}
-
-RoomSurvey room_finish(const RoomSamples& rs, const XrPosef& head, XrTime time) {
-  RoomSurvey out;
-  out.done = true;
-  out.rays = rs.rays;
-  out.informed = rs.informed;
-  out.head = head.position;
-  out.headY = head.position.y;
-  const XrVector3f fwd = qrot(head.orientation, {0.f, 0.f, -1.f});
-  out.yaw = std::atan2(-fwd.x, -fwd.z);
-  // Level hits by height, in clusters within +-3 cm.
-  std::vector<RoomSamples::Level> lv = rs.level;
-  std::sort(lv.begin(), lv.end(), [](const auto& a, const auto& b) { return a.y < b.y; });
-  struct Cluster {
-    float y, near, far;
-    int n;
-  };
-  std::vector<Cluster> clusters;
-  for (size_t i = 0; i < lv.size();) {
-    size_t j = i;
-    float near = lv[i].d, far = lv[i].d;
-    while (j + 1 < lv.size() && lv[j + 1].y - lv[i].y < 0.06f) {
-      ++j;
-      near = std::min(near, lv[j].d);
-      far = std::max(far, lv[j].d);
-    }
-    clusters.push_back({lv[(i + j) / 2].y, near, far, static_cast<int>(j - i + 1)});
-    i = j + 1;
-  }
-  if (float y; locate_floor(time, y)) {
-    out.floor = true;
-    out.floorY = y;
-  } else {
-    for (const Cluster& c : clusters) // the lowest well-seen level surface a seat's height or more down
-      if (c.n >= 3 && c.y < out.headY - 0.8f) {
-        out.floor = true;
-        out.floorY = c.y;
-        break;
-      }
-  }
-  // The desk: the best-seen level surface 10-80 cm under the eyes, within
-  // reach, and clear of the floor.
-  const Cluster* desk = nullptr;
-  for (const Cluster& c : clusters) {
-    const float dy = c.y - out.headY;
-    if (c.n >= 4 && dy > -0.8f && dy < -0.1f && c.near < 1.4f && (!out.floor || c.y > out.floorY + 0.3f) &&
-        (!desk || c.n > desk->n))
-      desk = &c;
-  }
-  if (desk) {
-    out.desk = true;
-    out.deskY = desk->y;
-    out.deskNear = desk->near;
-    out.deskFar = desk->far;
-  }
-  // Room ahead: the nearer walls the forward rays found, or open when they
-  // mostly found nothing within reach.
-  if (!rs.walls.empty()) {
-    std::vector<float> w = rs.walls;
-    std::sort(w.begin(), w.end());
-    out.clearance = w[w.size() / 5];
-  } else if (rs.open > 0) {
-    out.clearance = kRoomReach;
-  }
-  const bool standing = out.floor && out.headY - out.floorY >= 1.4f;
-  out.kind = out.desk && !standing ? RoomSurvey::Kind::Desk
-           : standing              ? RoomSurvey::Kind::Room
-           : out.floor             ? RoomSurvey::Kind::Couch
-                                   : RoomSurvey::Kind::Unknown;
-  room_fit(rs, out);
-  return out;
-}
-
-// Room capture's (below): whether one is running, and a depth hit along a
-// ray from the head while it does.
-int capture_casting();
-void capture_ambient(bool ok);
-void capture_moved(XrVector3f p0, float y0, XrVector3f p1, float y1);
-void capture_note_cast();
-void capture_note_hit(const XrVector3f& origin, const XrVector3f& point);
-
-// While a room capture runs: a grid of rays across the view (5 across, 4
-// down, within 25 and 18 degrees of its middle), each hit noted by its
-// direction from the head, so the capture's lights get a place in the room
-// as well as a direction (a lamp or window seen straight on, which a
-// capture asks for).
-void light_cast(SurfaceWorker& w, const XrPosef& head, XrTime time) {
-  XrEnvironmentRaycastFilterDistanceMETA reach{XR_TYPE_ENVIRONMENT_RAYCAST_FILTER_DISTANCE_META};
-  reach.maxDistance = kRoomReach;
-  const XrEnvironmentRaycastFilterBaseHeaderMETA* filters[] = {
-      reinterpret_cast<const XrEnvironmentRaycastFilterBaseHeaderMETA*>(&reach)};
-  capture_note_cast();
-  for (const float x : {-0.47f, -0.23f, 0.f, 0.23f, 0.47f})
-    for (const float y : {-0.32f, -0.11f, 0.11f, 0.32f}) {
-      const float n = std::sqrt(x * x + y * y + 1.f);
-      XrEnvironmentRaycastHitGetInfoMETA gi{XR_TYPE_ENVIRONMENT_RAYCAST_HIT_GET_INFO_META};
-      gi.baseSpace = B.space;
-      gi.time = time;
-      gi.origin = head.position;
-      gi.direction = qrot(head.orientation, {x / n, y / n, -1.f / n});
-      gi.filterCount = 1;
-      gi.filters = filters;
-      XrEnvironmentRaycastHitMETA hit{XR_TYPE_ENVIRONMENT_RAYCAST_HIT_META};
-      if (XR_SUCCEEDED(B.performRaycast(w.raycaster, &gi, &hit)) &&
-          (hit.status == XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_META ||
-           hit.status == XR_ENVIRONMENT_RAYCAST_HIT_STATUS_HIT_INVALID_ORIENTATION_META))
-        capture_note_hit(head.position, hit.pose.position);
-    }
-}
-
 void surface_main() {
   using State = SurfaceEstimate::State;
   SurfaceWorker w;
-  RoomSamples rs; // the room survey's
-  bool freshSurvey = false;
   w.lineNs = w.timingNs = monotonic_ns();
   for (;;) {
-    bool placing, reset, surveying, headValid;
-    XrPosef head;
+    bool placing, reset;
     int64_t burstUntil;
     XrTime time;
-    std::array<XrVector3f, 2> hands;
-    std::array<bool, 2> handValid;
     {
       std::unique_lock lock{g_surface.mutex};
-      // 15 casts a second while casting, the raycaster's future polled every
-      // 50 ms while it's created; otherwise asleep until asked (waking each
-      // second to let an idle raycaster go).
-      const bool surveyDue = (g_surface.surveyWanted && !g_surface.survey.done) || capture_casting() != 0;
+      // 15 times a second while measuring; otherwise asleep until asked.
       if (!g_surface.stop && !g_surface.reset)
-        g_surface.cv.wait_for(lock, w.caster == Caster::Creating ? std::chrono::milliseconds(50)
-                                    : w.active || surveyDue      ? std::chrono::milliseconds(66)
-                                                                 : std::chrono::milliseconds(1000));
+        g_surface.cv.wait_for(lock, w.active ? std::chrono::milliseconds(66) : std::chrono::milliseconds(1000));
       if (g_surface.stop)
         break;
-      surveying = g_surface.surveyWanted && !g_surface.survey.done;
-      freshSurvey |= std::exchange(g_surface.surveyFresh, false);
-      head = g_surface.head;
-      headValid = g_surface.headValid;
       placing = g_surface.placing;
       reset = std::exchange(g_surface.reset, false);
       burstUntil = g_surface.burstUntilNs;
       time = g_surface.displayTime;
-      hands = g_surface.hands;
-      handValid = g_surface.handValid;
     }
     const int64_t now = monotonic_ns();
     if (reset) {
       w.est = {};
       w.recent.clear();
       surface_publish(w.est);
-    }
-    if (surveying && headValid && time != 0) {
-      if (std::exchange(freshSurvey, false))
-        rs = {};
-      if (rs.startNs == 0)
-        rs.startNs = now;
-      bool canCast = false;
-      if (B.envRaycast && (w.caster == Caster::Off || w.caster == Caster::Creating || w.caster == Caster::Ready)) {
-        raycaster_step(w);
-        canCast = w.caster == Caster::Ready;
-        if (canCast) {
-          room_cast(w, rs, head, time);
-          w.lastCastNs = now;
-        }
-      }
-      const bool creating = w.caster == Caster::Creating && now - rs.startNs < 3000 * kMsNs;
-      if ((!canCast && !creating) || (rs.passes >= 10 && rs.informed >= 60) || now - rs.startNs > 6000 * kMsNs) {
-        const RoomSurvey r = room_finish(rs, head, time);
-        std::lock_guard lock{g_surface.mutex};
-        g_surface.survey = r;
-      }
-    }
-    const int casting = capture_casting();
-    if (casting != w.captureCasting) {
-      w.captureCasting = casting;
-      if (casting == 1)
-        Log.info("Room capture: casting (raycaster {}, head {}, time {})", static_cast<int>(w.caster), headValid,
-                 time != 0);
-    }
-    // Ambient capture's casts at its frames' pace.
-    if (casting != 0 && (casting == 1 || now - w.lightCastNs >= kCapAmbientMs * kMsNs) && headValid && time != 0 &&
-        B.envRaycast && (w.caster == Caster::Off || w.caster == Caster::Creating || w.caster == Caster::Ready)) {
-      raycaster_step(w);
-      if (w.caster == Caster::Ready) {
-        light_cast(w, head, time);
-        w.lastCastNs = w.lightCastNs = now;
-      }
     }
     const bool active = placing || now < burstUntil;
     if (active && !w.active) {
@@ -5568,39 +4636,24 @@ void surface_main() {
     }
     w.active = active;
     w.placing = placing;
-    if (!active) {
-      // An idle raycaster goes after 2 s: whatever it keeps running for
-      // depth isn't paid for during fights.
-      if (w.caster == Caster::Ready && now - w.lastCastNs > 2000 * kMsNs)
-        raycaster_destroy(w);
-      else if (w.caster == Caster::Creating)
-        raycaster_step(w);
+    if (!active)
       continue;
-    }
     const ArenaSnapshot a = arena_snapshot();
     if (!a.footprint.valid || time == 0)
       continue;
-    if (B.envRaycast && (w.caster == Caster::Off || w.caster == Caster::Creating || w.caster == Caster::Ready)) {
-      raycaster_step(w);
-      if (w.caster != Caster::Ready)
-        continue;
-      surface_note(w, cast_footprint(w, a, time, hands, handValid), now, a);
-      w.lastCastNs = now;
-      surface_publish(w.est);
-      if (surface_settings().log)
-        surface_log(w, now, a);
-    } else if (float y; locate_floor(time, y)) {
+    // A raycast backend (P2) measures here first (surface_cluster,
+    // surface_note, surface_publish, surface_log); the floor stands in.
+    if (float y; locate_floor(time, y)) {
       if (w.est.state == State::Unknown)
         Log.info("Surface under stage {}: the floor, at y {:.3f}", a.stage, y);
       w.est = {State::Known, SurfaceEstimate::Source::Floor, y, 1.f, 0.f};
       surface_publish(w.est);
     }
   }
-  raycaster_destroy(w);
 }
 
 void start_surface_worker() {
-  if (g_surfaceThread.joinable() || (!B.envRaycast && !B.floorSpace))
+  if (g_surfaceThread.joinable() || !B.floorSpace)
     return;
   {
     std::lock_guard lock{g_surface.mutex};
@@ -5609,7 +4662,8 @@ void start_surface_worker() {
   g_surfaceThread = std::thread(surface_main);
 }
 
-// Before the session goes: the raycaster is the session's child.
+// Before the session goes (a raycast backend's handles are the session's
+// children).
 void stop_surface_worker() {
   if (!g_surfaceThread.joinable())
     return;
@@ -5621,9 +4675,10 @@ void stop_surface_worker() {
   g_surfaceThread.join();
 }
 
-// XR thread, every frame: what the worker casts for. While the stage is
-// being placed it casts all along; once it's let go, half a second more to
-// confirm; when a fight's stage appears without a hold (netplay), a second.
+// XR thread, every frame: what the worker measures for. While the stage is
+// being placed it measures all along; once it's let go, half a second more
+// to confirm; when a fight's stage appears without a hold (netplay), a
+// second.
 void surface_frame(bool fight, bool placing, XrTime time) {
   if (!g_surfaceThread.joinable())
     return;
@@ -5636,21 +4691,9 @@ void surface_frame(bool fight, bool placing, XrTime time) {
   const bool changed = placing != wasPlacing || burstMs > 0;
   wasFight = fight;
   wasPlacing = placing;
-  bool viewsValid;
-  {
-    std::lock_guard lock{g_viewMutex};
-    viewsValid = g_viewsValid;
-  }
-  static const bool survey = env_flag("AURORA_XR_ROOM_SURVEY", kRoomSurveyDefault);
   std::lock_guard lock{g_surface.mutex};
   g_surface.displayTime = time;
   g_surface.placing = placing;
-  g_surface.head = {B.headOrientation, B.head};
-  g_surface.headValid = viewsValid;
-  if (survey && viewsValid && B.focused && !g_surface.surveyWanted) {
-    g_surface.surveyWanted = true;
-    g_surface.cv.notify_one();
-  }
   for (int h = 0; h < 2; ++h) {
     g_surface.hands[h] = G.hands[h].touch;
     g_surface.handValid[h] = G.hands[h].valid;
@@ -5661,333 +4704,17 @@ void surface_frame(bool fight, bool placing, XrTime time) {
     g_surface.cv.notify_one();
 }
 
-// XR thread, every frame: once the room survey is done, the defaults it
-// suggests for what the player hasn't placed yet, and the screen's glide:
-// where room_fit found the stage and the screen fit; when the rays saw too
-// little for that, by the kind of place:
-//   desk:  the stage on the desk, within reach (today's desk scale, 0.0035);
-//          the screen as it is (0.7 m at 0.85 m);
-//   couch: seated with no desk ahead: the stage 0.007 at 1.4 m, 35 cm under
-//          the eyes; the screen 1.3 m wide at 1.5 m;
-//   room:  standing: the stage 0.011 at 2 m, 60 cm under; the screen 1.7 m
-//          at 2 m;
-// each brought in, and shrunk with it (the same size to the eye), to stay
-// clear of a wall ahead. Unknown (no raycast and no floor): as it is. Not
-// over an adopted spot, a stage already placed or up, a screen the player
-// moved, or AURORA_XR_ARENA_POS/_SCALE and AURORA_XR_SCREEN_DISTANCE/_WIDTH.
-// A recenter (room_resurvey): when the survey starts over (XR thread).
-struct {
-  int64_t startNs = 0;  // monotonic_ns; 0: none due
-  bool waiting = false; // started; the screen (and the stage) go where they fit once it's done
-  bool stage = false;   // the stage was being placed
-} g_resurvey;
+// Room capture's (below): ambient capture allowed, and the room moved in
+// LOCAL.
+void capture_ambient(bool ok);
+void capture_moved(XrVector3f p0, float y0, XrVector3f p1, float y1);
 
-// XR thread, at a recenter: a fresh survey from where the player is now,
-// and the screen put where it fits ahead of them, as wide to the eye as
-// they last made it; while the stage is being placed, the stage too, rather
-// than kept where it was in the room. A moment later, so the rays are all
-// cast in the new space.
-void room_resurvey() {
-  static const bool survey = env_flag("AURORA_XR_ROOM_SURVEY", kRoomSurveyDefault);
-  if (!survey || !g_surfaceThread.joinable())
-    return;
-  g_resurvey.startNs = monotonic_ns() + 300 * kMsNs;
-  g_resurvey.stage = g_placing.load() != 0;
-}
-
-void room_survey_apply() {
-  static bool applied = false;
-  if (g_screenGlide.on && G.target == Target::Screen && (G.oneHand >= 0 || G.twoHands)) {
-    g_screenGlide.on = false; // the player took it first
-    g_screenMoved = true;
-  }
-  if (g_screenGlide.on) {
-    ScreenPose& s = screen_pose();
-    const float t = smoothstep(0.f, 1.f, static_cast<float>(monotonic_ns() - g_screenGlide.startNs) / (800.f * kMsNs));
-    const ScreenPose &a = g_screenGlide.from, &b = g_screenGlide.to;
-    s.pos = a.pos + (b.pos - a.pos) * t;
-    s.width = a.width + (b.width - a.width) * t;
-    XrQuaternionf q{a.orientation.x + (b.orientation.x - a.orientation.x) * t,
-                    a.orientation.y + (b.orientation.y - a.orientation.y) * t,
-                    a.orientation.z + (b.orientation.z - a.orientation.z) * t,
-                    a.orientation.w + (b.orientation.w - a.orientation.w) * t};
-    const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-    if (n > 1e-6f)
-      s.orientation = {q.x / n, q.y / n, q.z / n, q.w / n};
-    if (t >= 1.f)
-      g_screenGlide.on = false;
-  }
-  // A recenter while placing (room_resurvey): the survey over from here,
-  // once the new space has settled, and the stage put where it fits ahead.
-  if (g_resurvey.startNs != 0 && monotonic_ns() >= g_resurvey.startNs) {
-    g_resurvey.startNs = 0;
-    g_resurvey.waiting = true;
-    std::lock_guard lock{g_surface.mutex};
-    g_surface.survey = {};
-    g_surface.surveyFresh = true;
-    g_surface.surveyWanted = true;
-    g_surface.cv.notify_one();
-    return;
-  }
-  bool resurveyed = false;
-  if (g_resurvey.waiting) {
-    std::lock_guard lock{g_surface.mutex};
-    resurveyed = g_surface.survey.done;
-  }
-  if (applied && !resurveyed)
-    return;
-  RoomSurvey r;
-  {
-    std::lock_guard lock{g_surface.mutex};
-    if (!g_surface.survey.done)
-      return;
-    r = g_surface.survey;
-  }
-  using Kind = RoomSurvey::Kind;
-  float scale = 0.0035f, dist = 0.7f, y = r.headY - 0.25f, screenW = 0.7f, screenD = 0.85f;
-  switch (r.kind) {
-  case Kind::Desk:
-    dist = std::clamp(r.deskNear + 0.3f, 0.55f, 0.95f);
-    y = std::max(r.headY - 0.25f, r.deskY + 0.15f);
-    break;
-  case Kind::Couch:
-    scale = 0.007f, dist = 1.4f, y = r.headY - 0.35f, screenW = 1.3f, screenD = 1.5f;
-    break;
-  case Kind::Room:
-    scale = 0.011f, dist = 2.f, y = r.headY - 0.6f, screenW = 1.7f, screenD = 2.f;
-    break;
-  case Kind::Unknown:
-    break;
-  }
-  if (r.fitted) {
-    scale = r.stageScale, dist = r.stageDist, y = r.stageY;
-  } else if (r.clearance > 0.f) {
-    const float maxDist = r.clearance - (0.2f + 60.f * scale); // the stage's depth this side of it
-    if (dist > maxDist) {
-      const float f = std::max(maxDist, 0.5f) / dist;
-      dist *= f;
-      scale = std::max(scale * f, 0.0035f);
-    }
-  }
-  if (r.screenFitted) {
-    screenD = r.screenDist, screenW = r.screenWidth;
-  } else if (r.clearance > 0.f) {
-    const float maxScreen = r.clearance - 0.25f;
-    if (screenD > maxScreen && screenD > 0.85f) {
-      const float f = std::max(maxScreen, 0.85f) / screenD;
-      screenD *= f;
-      screenW = std::max(screenW * f, 0.7f);
-    }
-  }
-  const auto clearance = r.clearance < 0.f ? std::string{"unknown"}
-                         : r.clearance >= kRoomReach ? fmt::format("open past {:.0f} m", kRoomReach)
-                                                     : fmt::format("{:.2f} m", r.clearance);
-  const auto far = r.far < 0.f ? std::string{"unknown"}
-                   : r.far >= kRoomReach ? fmt::format("open past {:.0f} m", kRoomReach)
-                                         : fmt::format("{:.2f} m", r.far);
-  Log.info("Room survey: {}/{} rays seen, {} hits; desk {}; floor {}; clear ahead {}, the far wall {}: {}{}",
-           r.informed, r.rays, r.points,
-           r.desk ? fmt::format("{:.2f} m under the eyes, {:.2f}-{:.2f} m out", r.headY - r.deskY, r.deskNear, r.deskFar)
-                  : std::string{"none"},
-           r.floor ? fmt::format("{:.2f} m under the eyes", r.headY - r.floorY) : std::string{"unknown"}, clearance,
-           far, room_kind_name(r.kind), r.fitted ? ", fitted" : "");
-  const bool screenEnv = std::getenv("AURORA_XR_SCREEN_DISTANCE") || std::getenv("AURORA_XR_SCREEN_WIDTH");
-  if (resurveyed) {
-    g_resurvey.waiting = false;
-    if (g_resurvey.stage) {
-      // The stage being placed, ahead of the eyes (LOCAL -z, the
-      // recenter's forward), at its own size; the defaults still those of
-      // the launch.
-      std::lock_guard lock{g_arenaMutex};
-      init_arena();
-      ArenaPose a = g_arena;
-      a.pos = XrVector3f{r.head.x, y, r.head.z - dist};
-      a.yaw = 0.f;
-      a.scale = scale * g_stageScale;
-      g_arena = a;
-      if (g_stage >= 0)
-        g_stageArenas[g_stage] = a;
-      Log.info("Recentered while placing: the stage {:.2f} m ahead, {:.2f} m under the eyes, {:.4f} m a unit", dist,
-               r.headY - y, scale);
-    }
-    // The screen, ahead, even if the player had moved it: a recenter asks
-    // for things in front. At its height; its size to the eye theirs.
-    if (!screenEnv && r.screenFitted) {
-      g_screenGlide.from = screen_pose();
-      g_screenGlide.to.pos =
-          XrVector3f{r.head.x, g_screenGlide.from.pos.y, r.head.z} + rot_y({0.f, 0.f, -screenD}, r.yaw);
-      g_screenGlide.to.orientation = yaw_quat(r.yaw);
-      g_screenGlide.to.width = screenW;
-      g_screenGlide.startNs = monotonic_ns();
-      g_screenGlide.on = true;
-      Log.info("Recentered: the screen to {:.2f} m wide at {:.2f} m", screenW, screenD);
-    }
-    if (applied)
-      return;
-  }
-  applied = true;
-  if (r.kind == Kind::Unknown && !r.fitted)
-    return;
-  const bool arenaEnv = std::getenv("AURORA_XR_ARENA_POS") || std::getenv("AURORA_XR_ARENA_SCALE");
-  {
-    std::lock_guard lock{g_arenaMutex};
-    init_arena();
-    if (!arenaEnv && !g_adoptedSet && g_stageArenas.empty() && g_stage < 0) {
-      g_defaultArena.pos = r.fitted ? XrVector3f{r.head.x, y, r.head.z - dist} : XrVector3f{0.f, y, -dist};
-      g_defaultArena.scale = scale;
-      g_arena = g_defaultArena;
-      g_arena.scale *= g_stageScale;
-      Log.info("Room survey: stages start {:.3f} m a unit, {:.2f} m out, {:.2f} m under the eyes", scale, dist,
-               r.headY - y);
-    }
-  }
-  if (!screenEnv && !g_screenMoved && (screenD != 0.85f || screenW != 0.7f)) {
-    g_screenGlide.from = screen_pose();
-    g_screenGlide.to.pos = XrVector3f{r.head.x, g_screenGlide.from.pos.y, r.head.z} + rot_y({0.f, 0.f, -screenD}, r.yaw);
-    g_screenGlide.to.orientation = yaw_quat(r.yaw);
-    g_screenGlide.to.width = screenW;
-    g_screenGlide.startNs = monotonic_ns();
-    g_screenGlide.on = true;
-    Log.info("Room survey: the screen to {:.2f} m wide at {:.2f} m", screenW, screenD);
-  }
-}
-
-// ---------------------------------------------------------------- XR thread: the stage spot's anchor
+// ---------------------------------------------------------------- XR thread: a recenter
 //
-// The stage spot (aurora_xr_adopt_stage: where every stage starts) is kept
-// in the room with a spatial anchor (docs/xr-stage-placement-ux.md C.5):
-// made where the spot is as it's adopted, saved to the headset
-// (XR_META_spatial_entity_persistence), its id and the spot's size in
-// stage-spot.txt beside launcher.cfg, most recently used first, up to eight
-// rooms. At each launch the saved ones are looked for
-// (XR_META_spatial_entity_discovery); the first the headset finds in the
-// room becomes the spot, so the first fight mode needn't ask for it again.
-// Each frame the anchor is located, and when it moves in LOCAL (a recenter,
-// tracking settling) the stage, the spot and every stage placed this session
-// move with it: the stage stays where the player put it in the room.
-// Adopting a spot again where the old one is found replaces it; elsewhere
-// both are kept. The launcher's Forget renames the file stage-spot.forget,
-// and the next launch erases those anchors from the headset. Without anchors
-// (USE_ANCHOR_API not granted, AURORA_XR_ANCHORS=0), a recenter's own
-// report (XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) keeps the stage
-// in place instead, and the spot lasts for the launch.
-struct SpotSaved {
-  XrUuidEXT uuid{};
-  float scale = 0.f;
-  int64_t used = 0; // seconds since the epoch
-};
-struct StageSpotAnchor {
-  bool started = false;
-  std::vector<SpotSaved> saved; // most recently used first
-  XrAsyncRequestIdFB discoverReq = 0, createReq = 0, statusReq = 0, saveReq = 0;
-  struct Candidate {
-    XrSpace space;
-    XrUuidEXT uuid;
-  };
-  std::vector<Candidate> candidates; // found, being located
-  XrSpace space = XR_NULL_HANDLE;   // the spot's
-  XrUuidEXT uuid{};
-  bool haveLast = false;
-  XrVector3f lastPos{};
-  float lastYaw = 0.f;
-  std::atomic<bool> createWanted{false};
-  XrSpace pending = XR_NULL_HANDLE; // made, being made storable and saved
-  XrUuidEXT pendingUuid{};
-  float pendingScale = 0.f;
-} g_spot;
-
-constexpr size_t kMaxSpots = 8;
-
-std::string spot_file(const char* name) {
-  return std::string(g_config.userPath ? g_config.userPath : ".") + "/" + name;
-}
-
-std::string uuid_hex(const XrUuidEXT& u) {
-  std::string s;
-  for (uint8_t b : u.data)
-    s += fmt::format("{:02x}", b);
-  return s;
-}
-
-bool uuid_parse(const std::string& s, XrUuidEXT& u) {
-  if (s.size() != 32)
-    return false;
-  for (int i = 0; i < 16; ++i)
-    u.data[i] = static_cast<uint8_t>(std::strtoul(s.substr(i * 2, 2).c_str(), nullptr, 16));
-  return true;
-}
-
-bool uuid_equal(const XrUuidEXT& a, const XrUuidEXT& b) { return std::memcmp(a.data, b.data, 16) == 0; }
-
-std::vector<SpotSaved> spot_read(const char* name) {
-  std::vector<SpotSaved> out;
-  FILE* f = std::fopen(spot_file(name).c_str(), "r");
-  if (!f)
-    return out;
-  char hex[64];
-  float scale;
-  long long used;
-  while (std::fscanf(f, "%63s %f %lld", hex, &scale, &used) == 3) {
-    SpotSaved s;
-    if (uuid_parse(hex, s.uuid) && scale > 0.f) {
-      s.scale = scale;
-      s.used = used;
-      out.push_back(s);
-    }
-  }
-  std::fclose(f);
-  return out;
-}
-
-void spot_write() {
-  std::sort(g_spot.saved.begin(), g_spot.saved.end(), [](const SpotSaved& a, const SpotSaved& b) { return a.used > b.used; });
-  FILE* f = std::fopen(spot_file("stage-spot.txt").c_str(), "w");
-  if (!f) {
-    Log.warn("Stage spot: can't write {}", spot_file("stage-spot.txt"));
-    return;
-  }
-  for (const SpotSaved& s : g_spot.saved)
-    std::fprintf(f, "%s %.6f %lld\n", uuid_hex(s.uuid).c_str(), s.scale, static_cast<long long>(s.used));
-  std::fclose(f);
-}
-
-int64_t now_seconds() {
-  return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-}
-
-void spot_erase(std::vector<XrUuidEXT> uuids) {
-  if (uuids.empty())
-    return;
-  XrSpacesEraseInfoMETA ei{XR_TYPE_SPACES_ERASE_INFO_META};
-  ei.uuidCount = static_cast<uint32_t>(uuids.size());
-  ei.uuids = uuids.data();
-  XrAsyncRequestIdFB req = 0;
-  const XrResult r = B.eraseSpaces(B.session, &ei, &req);
-  Log.info("Stage spot: erasing {} anchor(s) from the headset: XrResult {}", uuids.size(), static_cast<int>(r));
-}
-
-// Turns a component on (or finds it on already). True when it's on now.
-bool spot_component(XrSpace space, XrSpaceComponentTypeFB type, XrAsyncRequestIdFB* req) {
-  XrSpaceComponentStatusFB st{XR_TYPE_SPACE_COMPONENT_STATUS_FB};
-  if (XR_SUCCEEDED(B.getComponentStatus(space, type, &st)) && st.enabled && !st.changePending)
-    return true;
-  XrSpaceComponentStatusSetInfoFB si{XR_TYPE_SPACE_COMPONENT_STATUS_SET_INFO_FB};
-  si.componentType = type;
-  si.enabled = XR_TRUE;
-  XrAsyncRequestIdFB r = 0;
-  const XrResult res = B.setComponentStatus(space, &si, &r);
-  if (req)
-    *req = r;
-  return res == XR_ERROR_SPACE_COMPONENT_STATUS_ALREADY_SET_FB;
-}
-
-void spot_save(XrSpace space) {
-  XrSpacesSaveInfoMETA si{XR_TYPE_SPACES_SAVE_INFO_META};
-  si.spaceCount = 1;
-  si.spaces = &space;
-  if (XR_FAILED(B.saveSpaces(B.session, &si, &g_spot.saveReq)))
-    Log.warn("Stage spot: the anchor couldn't be saved");
-}
+// The stage spot (aurora_xr_adopt_stage: where every stage starts) lasts the
+// launch. A recenter's own report (XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_
+// PENDING) keeps the stage and the screen in their places in the room
+// (spot_recentered).
 
 float pose_yaw(const XrQuaternionf& q) {
   const XrVector3f fwd = qrot(q, {0.f, 0.f, -1.f});
@@ -6082,10 +4809,6 @@ void spot_recenter_frame() {
     std::lock_guard lock{g_arenaMutex};
     if (g_arenaInit)
       move_arenas(o, yaw, {0.f, 0.f, 0.f}, 0.f);
-    if (g_spot.haveLast) {
-      g_spot.lastPos = rot_y(g_spot.lastPos - o, -yaw);
-      g_spot.lastYaw -= yaw;
-    }
   }
   const XrQuaternionf turn = yaw_quat(-yaw);
   auto move = [&](ScreenPose& s) {
@@ -6094,269 +4817,8 @@ void spot_recenter_frame() {
   };
   if (g_screenInit)
     move(g_screen);
-  move(g_screenGlide.from);
-  move(g_screenGlide.to);
   Log.info("Recentered: the stage and the screen kept their places in the room ({:.2f} m, {:.0f} deg)", vlen(o),
            yaw * 57.2958f);
-}
-
-// XR thread: a spatial anchor event. True if it was one.
-bool spot_event(const XrEventDataBuffer& ev) {
-  switch (ev.type) {
-  case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META: {
-    const auto& e = reinterpret_cast<const XrEventDataSpaceDiscoveryResultsAvailableMETA&>(ev);
-    if (e.requestId != g_spot.discoverReq)
-      return true;
-    XrSpaceDiscoveryResultsMETA res{XR_TYPE_SPACE_DISCOVERY_RESULTS_META};
-    if (XR_FAILED(B.retrieveDiscovery(B.session, e.requestId, &res)))
-      return true;
-    std::vector<XrSpaceDiscoveryResultMETA> found(res.resultCountOutput);
-    res.resultCapacityInput = static_cast<uint32_t>(found.size());
-    res.results = found.data();
-    if (XR_FAILED(B.retrieveDiscovery(B.session, e.requestId, &res)))
-      return true;
-    for (uint32_t i = 0; i < res.resultCountOutput; ++i) {
-      spot_component(found[i].space, XR_SPACE_COMPONENT_TYPE_LOCATABLE_FB, nullptr);
-      g_spot.candidates.push_back({found[i].space, found[i].uuid});
-    }
-    Log.info("Stage spot: {} saved anchor(s) found, locating", res.resultCountOutput);
-    return true;
-  }
-  case XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META: {
-    const auto& e = reinterpret_cast<const XrEventDataSpaceDiscoveryCompleteMETA&>(ev);
-    if (e.requestId == g_spot.discoverReq && XR_FAILED(e.result))
-      Log.info("Stage spot: discovery ended, XrResult {}", static_cast<int>(e.result));
-    return true;
-  }
-  case XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB: {
-    const auto& e = reinterpret_cast<const XrEventDataSpatialAnchorCreateCompleteFB&>(ev);
-    if (e.requestId != g_spot.createReq)
-      return true;
-    if (XR_FAILED(e.result)) {
-      Log.warn("Stage spot: the anchor wasn't made: XrResult {}", static_cast<int>(e.result));
-      return true;
-    }
-    g_spot.pending = e.space;
-    g_spot.pendingUuid = e.uuid;
-    if (spot_component(e.space, XR_SPACE_COMPONENT_TYPE_STORABLE_FB, &g_spot.statusReq))
-      spot_save(e.space);
-    return true;
-  }
-  case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB: {
-    const auto& e = reinterpret_cast<const XrEventDataSpaceSetStatusCompleteFB&>(ev);
-    if (e.requestId == g_spot.statusReq && e.space == g_spot.pending) {
-      if (XR_SUCCEEDED(e.result) || e.result == XR_ERROR_SPACE_COMPONENT_STATUS_ALREADY_SET_FB)
-        spot_save(e.space);
-      else
-        Log.warn("Stage spot: the anchor can't be stored: XrResult {}", static_cast<int>(e.result));
-    }
-    return true;
-  }
-  case XR_TYPE_EVENT_DATA_SPACES_SAVE_RESULT_META: {
-    const auto& e = reinterpret_cast<const XrEventDataSpacesSaveResultMETA&>(ev);
-    if (e.requestId != g_spot.saveReq || g_spot.pending == XR_NULL_HANDLE)
-      return true;
-    if (XR_FAILED(e.result)) {
-      Log.warn("Stage spot: the anchor wasn't saved: XrResult {}", static_cast<int>(e.result));
-      xrDestroySpace(g_spot.pending);
-      g_spot.pending = XR_NULL_HANDLE;
-      return true;
-    }
-    // The old spot's anchor found here: the same room, so this replaces it.
-    std::vector<XrUuidEXT> erase;
-    if (g_spot.space != XR_NULL_HANDLE && g_spot.haveLast) {
-      erase.push_back(g_spot.uuid);
-      std::erase_if(g_spot.saved, [&](const SpotSaved& s) { return uuid_equal(s.uuid, g_spot.uuid); });
-    }
-    if (g_spot.space != XR_NULL_HANDLE)
-      xrDestroySpace(g_spot.space);
-    g_spot.space = g_spot.pending;
-    g_spot.uuid = g_spot.pendingUuid;
-    g_spot.pending = XR_NULL_HANDLE;
-    g_spot.haveLast = false;
-    g_spot.saved.insert(g_spot.saved.begin(), {g_spot.uuid, g_spot.pendingScale, now_seconds()});
-    while (g_spot.saved.size() > kMaxSpots) {
-      erase.push_back(g_spot.saved.back().uuid);
-      g_spot.saved.pop_back();
-    }
-    spot_write();
-    spot_erase(erase);
-    Log.info("Stage spot saved in the room (anchor {})", uuid_hex(g_spot.uuid));
-    return true;
-  }
-  case XR_TYPE_EVENT_DATA_SPACES_ERASE_RESULT_META:
-    return true;
-  default:
-    return false;
-  }
-}
-
-// Whether a point (in B.space) is inside either eye's view: 1 yes, 0 no, -1
-// no views yet.
-int in_view(XrVector3f p) {
-  std::array<XrView, 2> views;
-  {
-    std::lock_guard lock{g_viewMutex};
-    if (!g_viewsValid)
-      return -1;
-    views = g_latestViews;
-  }
-  for (const XrView& v : views) {
-    const XrVector3f l = qrot(qconj(v.pose.orientation), p - v.pose.position);
-    if (l.z > -0.05f)
-      continue;
-    const float x = l.x / -l.z, y = l.y / -l.z;
-    if (x >= std::tan(v.fov.angleLeft) && x <= std::tan(v.fov.angleRight) && y >= std::tan(v.fov.angleDown) &&
-        y <= std::tan(v.fov.angleUp))
-      return 1;
-  }
-  return 0;
-}
-
-// XR thread, every frame while the session runs.
-void spot_frame(XrTime time) {
-  if (!B.anchors || !B.running || time == 0)
-    return;
-  if (!g_spot.started) {
-    g_spot.started = true;
-    // Forgotten in the launcher: off the headset too.
-    std::vector<XrUuidEXT> forget;
-    for (const SpotSaved& s : spot_read("stage-spot.forget"))
-      forget.push_back(s.uuid);
-    if (!forget.empty()) {
-      spot_erase(forget);
-      std::remove(spot_file("stage-spot.forget").c_str());
-    }
-    g_spot.saved = spot_read("stage-spot.txt");
-    if (!g_spot.saved.empty()) {
-      std::vector<XrUuidEXT> uuids;
-      for (const SpotSaved& s : g_spot.saved)
-        uuids.push_back(s.uuid);
-      XrSpaceFilterUuidMETA fu{XR_TYPE_SPACE_FILTER_UUID_META};
-      fu.uuidCount = static_cast<uint32_t>(uuids.size());
-      fu.uuids = uuids.data();
-      const XrSpaceFilterBaseHeaderMETA* filters[] = {reinterpret_cast<const XrSpaceFilterBaseHeaderMETA*>(&fu)};
-      XrSpaceDiscoveryInfoMETA di{XR_TYPE_SPACE_DISCOVERY_INFO_META};
-      di.filterCount = 1;
-      di.filters = filters;
-      const XrResult r = B.discoverSpaces(B.session, &di, &g_spot.discoverReq);
-      Log.info("Stage spot: looking for {} saved spot(s) in the room: XrResult {}", uuids.size(), static_cast<int>(r));
-    }
-  }
-  // A spot just adopted: an anchor where it is.
-  if (g_spot.createWanted.exchange(false)) {
-    ArenaPose a;
-    {
-      std::lock_guard lock{g_arenaMutex};
-      a = g_adoptedArena;
-    }
-    XrSpatialAnchorCreateInfoFB ci{XR_TYPE_SPATIAL_ANCHOR_CREATE_INFO_FB};
-    ci.space = B.space;
-    ci.poseInSpace = {yaw_quat(a.yaw), a.pos};
-    ci.time = time;
-    g_spot.pendingScale = a.scale;
-    if (XR_FAILED(B.createSpatialAnchor(B.session, &ci, &g_spot.createReq)))
-      Log.warn("Stage spot: no anchor could be made");
-  }
-  auto locate = [&](XrSpace space, XrVector3f& pos, float& yaw) {
-    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-    if (XR_FAILED(xrLocateSpace(space, B.space, time, &loc)))
-      return false;
-    constexpr XrSpaceLocationFlags kValid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-    if ((loc.locationFlags & kValid) != kValid)
-      return false;
-    pos = loc.pose.position;
-    yaw = pose_yaw(loc.pose.orientation);
-    return true;
-  };
-  // Saved spots, until one is found here (or the player places one first).
-  // One counts only if it's in view the first time it's located: a spot
-  // saved in another room can still be located through the walls (the same
-  // space map), and took the stage there.
-  if (!g_spot.candidates.empty()) {
-    bool adopted;
-    {
-      std::lock_guard lock{g_arenaMutex};
-      adopted = g_adoptedSet;
-    }
-    for (size_t i = 0; i < g_spot.candidates.size() && !adopted; ++i) {
-      XrVector3f pos;
-      float yaw;
-      if (!locate(g_spot.candidates[i].space, pos, yaw))
-        continue;
-      const int seen = in_view(pos);
-      if (seen < 0)
-        continue;
-      if (seen == 0) {
-        Log.info("Stage spot: saved anchor {} is out of view ({:.1f} m away); not used this session",
-                 uuid_hex(g_spot.candidates[i].uuid), vlen(pos - B.head));
-        xrDestroySpace(g_spot.candidates[i].space);
-        g_spot.candidates.erase(g_spot.candidates.begin() + static_cast<long>(i));
-        --i;
-        continue;
-      }
-      auto it = std::find_if(g_spot.saved.begin(), g_spot.saved.end(),
-                             [&](const SpotSaved& s) { return uuid_equal(s.uuid, g_spot.candidates[i].uuid); });
-      if (it == g_spot.saved.end())
-        continue;
-      {
-        std::lock_guard lock{g_arenaMutex};
-        init_arena();
-        g_adoptedArena = {pos, yaw, it->scale};
-        g_adoptedSet = true;
-        g_stageArenas.clear();
-      }
-      it->used = now_seconds();
-      g_spot.space = g_spot.candidates[i].space;
-      g_spot.uuid = g_spot.candidates[i].uuid;
-      g_spot.candidates.erase(g_spot.candidates.begin() + static_cast<long>(i));
-      g_spot.haveLast = true;
-      g_spot.lastPos = pos;
-      g_spot.lastYaw = yaw;
-      spot_write();
-      adopted = true;
-      Log.info("Stage spot found in the room (anchor {}): {:.2f},{:.2f},{:.2f}, yaw {:.0f} deg, scale {:.5f}",
-               uuid_hex(g_spot.uuid), pos.x, pos.y, pos.z, yaw * 57.2958f, it->scale);
-    }
-    if (adopted) {
-      for (auto& c : g_spot.candidates)
-        xrDestroySpace(c.space);
-      g_spot.candidates.clear();
-    }
-  }
-  // The spot's anchor: where it is now; if it moved in LOCAL, everything
-  // placed moves with it.
-  if (g_spot.space != XR_NULL_HANDLE) {
-    XrVector3f pos;
-    float yaw;
-    if (locate(g_spot.space, pos, yaw)) {
-      if (g_spot.haveLast) {
-        const XrVector3f d = pos - g_spot.lastPos;
-        if (vlen(d) > 0.0005f || std::abs(yaw - g_spot.lastYaw) > 0.001f) {
-          std::lock_guard lock{g_arenaMutex};
-          move_arenas(g_spot.lastPos, g_spot.lastYaw, pos, yaw);
-          if (vlen(d) > 0.02f)
-            Log.info("Stage spot: the room moved {:.2f} m in tracking space; the stage kept its place", vlen(d));
-        }
-      }
-      g_spot.haveLast = true;
-      g_spot.lastPos = pos;
-      g_spot.lastYaw = yaw;
-    }
-  }
-}
-
-void spot_destroy() {
-  for (auto& c : g_spot.candidates)
-    xrDestroySpace(c.space);
-  g_spot.candidates.clear();
-  if (g_spot.space != XR_NULL_HANDLE)
-    xrDestroySpace(g_spot.space);
-  if (g_spot.pending != XR_NULL_HANDLE)
-    xrDestroySpace(g_spot.pending);
-  g_spot.space = g_spot.pending = XR_NULL_HANDLE;
-  g_spot.haveLast = false;
-  g_spot.started = false;
 }
 
 constexpr uint32_t kShadowSize = 128;
@@ -6504,315 +4966,6 @@ uint32_t sanitize_layers(const XrCompositionLayerBaseHeader** layers, uint32_t c
   return kept;
 }
 
-// ---------------------------------------------------------------- XR worker: the room's grade
-//
-// During a fight in mixed reality the room takes on a little of the stage's
-// palette (docs/xr-stage-grounding-report.md, T5; Resolution Games' colour
-// tint on the video feed): Brinstar's warm red, Icicle Mountain's and Big
-// Blue's cool, Fountain of Dreams' dusk violet, the house lights down for
-// Battlefield and Final Destination. The game names each stage's grade
-// (aurora_xr_set_room_grade, src/pc/xr_scene.c). It's a passthrough style,
-// so the compositor applies it and the eye pass pays nothing. With
-// XR_META_passthrough_color_lut it's a colour LUT built for the stage and an
-// interpolated map from an identity LUT to it, whose weight fades in as the
-// fight starts (or its hold is let go) and out as it ends; without the
-// extension, brightness and saturation, which can't tint. A grade may also
-// change mid-fight (Venom's caves, as its lights dim): the LUT is then
-// rewritten in place, at most ten times a second. A worker thread
-// builds the LUTs and sets the styles; the XR thread only says whether a
-// fight shows over the room.
-//
-// Off by default (grade_wanted): AURORA_XR_GRADE=1 turns it on;
-// AURORA_XR_GRADE_STRENGTH (1) scales every
-// grade's departure from none; AURORA_XR_GRADE_FADE (1 s) is the fade's
-// length; AURORA_XR_GRADE_LUT (16, up to 32 and the runtime's limit; 0:
-// brightness and saturation instead) the LUT's size; AURORA_XR_GRADE_LOG=1
-// logs the builds and the fades.
-
-// Gains per channel (linear light) and a saturation; all 1 is none.
-struct RoomGrade {
-  float r = 1.f, g = 1.f, b = 1.f, saturation = 1.f;
-  bool none() const { return r == 1.f && g == 1.f && b == 1.f && saturation == 1.f; }
-  // Its departure from none scaled by k.
-  RoomGrade scaled(float k) const {
-    return {1.f + (r - 1.f) * k, 1.f + (g - 1.f) * k, 1.f + (b - 1.f) * k, 1.f + (saturation - 1.f) * k};
-  }
-};
-
-struct GradeSettings {
-  bool on = true, log = false;
-  float strength = 1.f, fade = 1.f;
-  uint32_t lut = 16; // 0: brightness and saturation
-};
-
-const GradeSettings& grade_settings() {
-  static const GradeSettings s = [] {
-    GradeSettings s;
-    s.on = grade_wanted();
-    s.log = env_flag("AURORA_XR_GRADE_LOG", false);
-    s.strength = std::clamp(env_float("AURORA_XR_GRADE_STRENGTH", 1.f), 0.f, 3.f);
-    s.fade = std::max(env_float("AURORA_XR_GRADE_FADE", 1.f), 0.05f);
-    // A power of two (the extension requires it), within its limit.
-    const uint32_t want = static_cast<uint32_t>(std::clamp(env_float("AURORA_XR_GRADE_LUT", 16.f), 0.f, 32.f));
-    s.lut = want >= 2 && B.maxLutResolution >= 2 ? std::bit_floor(std::min(want, B.maxLutResolution)) : 0;
-    return s;
-  }();
-  return s;
-}
-
-// Between the game, the XR thread and the worker.
-struct GradeShared {
-  std::mutex mutex;
-  std::condition_variable cv;
-  RoomGrade grade;   // the current stage's: the game's, or the panel's in its place
-  uint64_t seq = 0;  // bumped with every new grade
-  bool on = false;   // a fight shows over the room
-  bool stop = false;
-  RoomGrade game;    // the game's for the current stage (aurora_xr_set_room_grade)
-  int stage = -1;    // aurora_xr_set_stage's
-  std::unordered_map<int, RoomGrade> panel; // set on the grade panel, by stage
-} g_grade;
-
-// The grade shown from now on. g_grade.mutex held.
-void set_grade_locked(const RoomGrade& grade) {
-  if (grade.r == g_grade.grade.r && grade.g == g_grade.grade.g && grade.b == g_grade.grade.b &&
-      grade.saturation == g_grade.grade.saturation)
-    return;
-  g_grade.grade = grade;
-  ++g_grade.seq;
-  g_grade.cv.notify_one();
-}
-std::thread g_gradeThread;
-// The passthrough's start, pause and styles, from the XR thread and the worker.
-std::mutex g_passthroughMutex;
-
-float srgb_decode(float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
-float srgb_encode(float l) {
-  l = std::clamp(l, 0.f, 1.f);
-  return l <= 0.0031308f ? l * 12.92f : 1.055f * std::pow(l, 1.f / 2.4f) - 0.055f;
-}
-
-// A res³ RGB LUT (sRGB in and out, red fastest): saturation about each
-// colour's luminance, then the gains, in linear light.
-std::vector<uint8_t> grade_lut(const RoomGrade& g, uint32_t res) {
-  std::vector<uint8_t> data(static_cast<size_t>(res) * res * res * 3);
-  std::vector<float> lin(res);
-  for (uint32_t i = 0; i < res; ++i)
-    lin[i] = srgb_decode(static_cast<float>(i) / static_cast<float>(res - 1));
-  size_t o = 0;
-  for (uint32_t bi = 0; bi < res; ++bi)
-    for (uint32_t gi = 0; gi < res; ++gi)
-      for (uint32_t ri = 0; ri < res; ++ri) {
-        const float r = lin[ri], gg = lin[gi], b = lin[bi];
-        const float y = 0.2126f * r + 0.7152f * gg + 0.0722f * b;
-        const float out[3] = {(y + (r - y) * g.saturation) * g.r, (y + (gg - y) * g.saturation) * g.g,
-                              (y + (b - y) * g.saturation) * g.b};
-        for (float c : out)
-          data[o++] = static_cast<uint8_t>(std::lround(srgb_encode(c) * 255.f));
-      }
-  return data;
-}
-
-XrPassthroughColorLutMETA create_lut(const RoomGrade& g, uint32_t res) {
-  const std::vector<uint8_t> data = grade_lut(g, res);
-  XrPassthroughColorLutCreateInfoMETA ci{XR_TYPE_PASSTHROUGH_COLOR_LUT_CREATE_INFO_META};
-  ci.channels = XR_PASSTHROUGH_COLOR_LUT_CHANNELS_RGB_META;
-  ci.resolution = res;
-  ci.data = {static_cast<uint32_t>(data.size()), data.data()};
-  XrPassthroughColorLutMETA lut = XR_NULL_HANDLE;
-  if (const XrResult r = B.createColorLut(B.passthrough, &ci, &lut); XR_FAILED(r)) {
-    Log.warn("Passthrough colour LUT ({}^3) not created: XrResult {}", res, static_cast<int>(r));
-    return XR_NULL_HANDLE;
-  }
-  return lut;
-}
-
-// A grade that changes during a fight (a stage's own lighting, as Venom's
-// caves) rewrites the LUT in place instead of making another.
-bool update_lut(XrPassthroughColorLutMETA lut, const RoomGrade& g, uint32_t res) {
-  if (!B.updateColorLut)
-    return false;
-  const std::vector<uint8_t> data = grade_lut(g, res);
-  XrPassthroughColorLutUpdateInfoMETA ui{XR_TYPE_PASSTHROUGH_COLOR_LUT_UPDATE_INFO_META};
-  ui.data = {static_cast<uint32_t>(data.size()), data.data()};
-  return XR_SUCCEEDED(B.updateColorLut(lut, &ui));
-}
-
-void grade_main() {
-  const GradeSettings& set = grade_settings();
-  uint32_t lutRes = set.lut;
-  XrPassthroughColorLutMETA identity = XR_NULL_HANDLE, target = XR_NULL_HANDLE;
-  // The look the target LUT (or the fallback) shows, strength applied: the
-  // last grade that wasn't none, kept so a grade going to none fades out.
-  RoomGrade built;
-  bool lookOn = false; // the current grade isn't none
-  uint64_t builtSeq = UINT64_MAX;
-  int64_t builtNs = 0, loggedNs = 0; // a new grade at most every 100 ms
-  float weight = 0.f;            // faded toward 1 while a fight shows, 0 otherwise
-  float appliedWeight = 0.f;     // in the style last set (0: a plain one)
-  bool force = false;
-  float loggedWant = 0.f;
-  auto last = std::chrono::steady_clock::now();
-  // A style with the grade at weight w, or plain at 0.
-  const auto apply = [&](float w) {
-    XrPassthroughStyleFB style{XR_TYPE_PASSTHROUGH_STYLE_FB};
-    style.textureOpacityFactor = 1.f;
-    style.edgeColor = {0.f, 0.f, 0.f, 0.f};
-    XrPassthroughColorMapInterpolatedLutMETA interp{XR_TYPE_PASSTHROUGH_COLOR_MAP_INTERPOLATED_LUT_META};
-    XrPassthroughBrightnessContrastSaturationFB bcs{XR_TYPE_PASSTHROUGH_BRIGHTNESS_CONTRAST_SATURATION_FB};
-    if (identity && target) {
-      // Weight 0 too: the style stays a LUT for the session, only its
-      // weight moves (below).
-      interp.sourceColorLut = identity;
-      interp.targetColorLut = target;
-      interp.weight = w;
-      style.next = &interp;
-    } else if (w > 0.f) {
-      // Brightness is about L* (-100 to 100): the gains' luminance as a
-      // change of lightness. Saturation as is. No tint.
-      const RoomGrade g = built.scaled(w);
-      const float lum = 0.2126f * g.r + 0.7152f * g.g + 0.0722f * g.b;
-      bcs.brightness = std::clamp(100.f * (std::cbrt(lum) - 1.f), -100.f, 100.f);
-      bcs.contrast = 1.f;
-      bcs.saturation = std::max(g.saturation, 0.f);
-      style.next = &bcs;
-    }
-    XrResult r;
-    {
-      std::lock_guard lock{g_passthroughMutex};
-      r = B.setPassthroughStyle(B.passthroughLayer, &style);
-    }
-    static int warnings = 0;
-    if (XR_FAILED(r) && warnings++ < 3)
-      Log.warn("Passthrough style not set: XrResult {}", static_cast<int>(r));
-    appliedWeight = w;
-  };
-  // The LUT style goes on once, now, at weight 0 (an identity LUT both
-  // ways), and stays until the end: the compositor blacked passthrough out
-  // for a moment each time a style with a LUT replaced a plain one or the
-  // other way round, so a fight's grade fading in and out only moves the
-  // weight.
-  if (lutRes > 0) {
-    identity = create_lut({}, lutRes);
-    target = identity ? create_lut({}, lutRes) : XR_NULL_HANDLE;
-    if (target)
-      apply(0.f);
-  }
-  for (;;) {
-    RoomGrade grade;
-    uint64_t seq;
-    bool on;
-    {
-      std::unique_lock lock{g_grade.mutex};
-      const bool fading = weight != (g_grade.on && lookOn ? 1.f : 0.f);
-      if (!g_grade.stop && (g_grade.seq == builtSeq || monotonic_ns() - builtNs < 100 * kMsNs))
-        g_grade.cv.wait_for(lock, fading || g_grade.seq != builtSeq ? std::chrono::milliseconds(33)
-                                                                    : std::chrono::milliseconds(1000));
-      if (g_grade.stop)
-        break;
-      grade = g_grade.grade;
-      seq = g_grade.seq;
-      on = g_grade.on;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    const float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.25f);
-    last = now;
-    if (const int64_t t0 = monotonic_ns(); seq != builtSeq && t0 - builtNs >= 100 * kMsNs) {
-      builtSeq = seq;
-      builtNs = t0;
-      const RoomGrade g = grade.scaled(set.strength);
-      lookOn = !g.none();
-      if (lookOn) {
-        built = g;
-        const char* how = "updated";
-        if (lutRes > 0) {
-          if (!identity)
-            identity = create_lut({}, lutRes);
-          if (!target || !update_lut(target, built, lutRes)) {
-            if (target)
-              B.destroyColorLut(target); // kept by the runtime while a style still uses it
-            target = identity ? create_lut(built, lutRes) : XR_NULL_HANDLE;
-            how = "built";
-          }
-          if (!target) {
-            lutRes = 0; // brightness and saturation from now on
-            Log.warn("Room grade: no colour LUTs, brightness and saturation instead");
-          }
-        }
-        if (set.log && t0 - loggedNs >= 1000 * kMsNs) {
-          loggedNs = t0;
-          Log.info("Room grade {:.2f},{:.2f},{:.2f} saturation {:.2f}: {} in {:.1f} ms", built.r, built.g, built.b,
-                   built.saturation, lutRes > 0 ? fmt::format("{}^3 LUT {}", lutRes, how) : std::string{"no LUT"},
-                   static_cast<double>(monotonic_ns() - t0) / 1e6);
-        }
-        force = true; // the style takes the new or rewritten LUT
-      }
-    }
-    const float want = on && lookOn ? 1.f : 0.f;
-    if (set.log && want != loggedWant && (want == 0.f || loggedWant == 0.f)) {
-      Log.info("Room grade fading {} (to {:.2f})", want > weight ? "in" : "out", want);
-      loggedWant = want;
-    }
-    if (weight != want) {
-      const float step = dt / set.fade;
-      weight = want > weight ? std::min(weight + step, want) : std::max(weight - step, want);
-    }
-    // Eased, so the fade starts and ends softly.
-    const float shown = smoothstep(0.f, 1.f, weight);
-    if (force || std::abs(shown - appliedWeight) >= 0.004f || (shown == 0.f) != (appliedWeight == 0.f)) {
-      apply(shown);
-      force = false;
-    }
-  }
-  // Plain again before the LUTs go (the session is ending).
-  if (target || appliedWeight > 0.f) {
-    XrPassthroughStyleFB plain{XR_TYPE_PASSTHROUGH_STYLE_FB};
-    plain.textureOpacityFactor = 1.f;
-    std::lock_guard lock{g_passthroughMutex};
-    B.setPassthroughStyle(B.passthroughLayer, &plain);
-  }
-  if (target)
-    B.destroyColorLut(target);
-  if (identity)
-    B.destroyColorLut(identity);
-}
-
-void start_grade_worker() {
-  if (g_gradeThread.joinable() || !grade_settings().on || !B.passthroughLayer || !B.setPassthroughStyle)
-    return;
-  {
-    std::lock_guard lock{g_grade.mutex};
-    g_grade.stop = false;
-  }
-  Log.info("Room grade: {}", grade_settings().lut > 0 ? fmt::format("colour LUTs, {}^3", grade_settings().lut)
-                                                      : std::string{"brightness and saturation"});
-  g_gradeThread = std::thread(grade_main);
-}
-
-// Before the passthrough layer goes.
-void stop_grade_worker() {
-  if (!g_gradeThread.joinable())
-    return;
-  {
-    std::lock_guard lock{g_grade.mutex};
-    g_grade.stop = true;
-  }
-  g_grade.cv.notify_one();
-  g_gradeThread.join();
-}
-
-// XR thread, every frame: whether a fight (not held for placing) shows over
-// the room.
-void grade_frame(bool on) {
-  static bool was = false;
-  if (on == was || !g_gradeThread.joinable())
-    return;
-  was = on;
-  std::lock_guard lock{g_grade.mutex};
-  g_grade.on = on;
-  g_grade.cv.notify_one();
-}
-
 // ---------------------------------------------------------------- XR thread: placing the stage
 //
 // While the game holds a fight before it starts (aurora_xr_set_placing), the
@@ -6928,11 +5081,6 @@ void build_placing_layers(PlacingLayers& out, int mode) {
     }
   }
   prevHeadYaw = headYaw;
-  // Hands, if one is tracked (a controller put down), else controllers.
-  // Without XR_FB_passthrough (not Quest), hands too while no Touch
-  // controller is current: glasses with no controllers shouldn't show the
-  // Touch cards whenever the hands drop out of view.
-  const bool hands = G.hands[0].tracked || G.hands[1].tracked || (!B.hasPassthroughExt && !B.touchCurrent);
   std::lock_guard lock{g_placingMutex};
   const auto ready = [](PlacingImage& img, const char* what) {
     if (img.width == 0)
@@ -6945,9 +5093,10 @@ void build_placing_layers(PlacingLayers& out, int mode) {
     return true;
   };
   for (int which = mode >= 2 ? 0 : 1; which < 2; ++which) {
-    // The hands' version when there is one, else the controllers'.
+    // The hands' version when there is one (glasses have no controllers),
+    // else the other.
     PlacingImage* img = &g_placingImages[which];
-    if (hands && g_placingImages[which + 2].width > 0)
+    if (g_placingImages[which + 2].width > 0)
       img = &g_placingImages[which + 2];
     if (!ready(*img, which == 0 ? "cards" : "legend"))
       continue;
@@ -7113,15 +5262,15 @@ struct {
   std::array<std::array<float, 3>, 9> sh[kRoomPresets.size()]; // per preset, unscaled (room_sh)
 } g_room;
 
-// Room capture (source ROOM): the room's light from a passthrough camera
-// (the platform's capture thread, aurora_xr_room_capture_*), estimated by
-// Roomtone (github.com/rhythmerc/roomtone): each frame's grid of linear
-// colour with its exposure and the head's pose, and the raycasts' depth
-// hits, become SH L2, up to two lights with a place in the room, and a
-// level that matches the brightness passthrough shows the room at, at the
+// Room capture (source ROOM): the room's light from a camera the platform
+// streams (the host's capture thread, aurora_xr_room_capture_*; the camera
+// itself is the host's), estimated by Roomtone
+// (github.com/rhythmerc/roomtone): each frame's grid of linear colour with
+// its exposure and the head's pose become SH L2, up to two lights with a
+// place in the room, and a level that matches the room's brightness at the
 // stage. A capture runs 20 s from choosing ROOM, the head looking around,
 // then ambiently while ROOM stays the source (in the menus and while the
-// stage is placed before a fight), at kCapAmbientMs a frame. In room_frame the
+// stage is placed before a fight), at the host's pace. In room_frame the
 // stage's unlit draws take the level from above (their tops the baked
 // colour times the level, times STRENGTH), and the fighters as the room's
 // mean light over every direction (kCapFighters times the level): a
@@ -7221,18 +5370,12 @@ struct Capture {
   // hold still (2026-10-26).
   bool room = false, ambientOk = false;
   uint32_t ambientFrames = 0; // since the last log
-  uint32_t casts = 0;
   bool any = false; // the estimate has a frame (capture_resume)
   // A room light calibration runs (aurora_xr_set_calibrating): frames as a
   // capture's, with no time limit; ended, for the capture thread's make and
   // log. The times the room changed and the capture started over.
   bool calibrating = false, calibrationEnded = false;
   uint32_t restarts = 0;
-  // The latest depth image (room_depth_feed, the XR thread), for the capture
-  // thread's next frame.
-  bool depthPending = false;
-  roomtone::DepthImage depth;
-  std::vector<uint16_t> depthPx;
   // The estimate: a make takes milliseconds (a build per point, with
   // voxels), on the capture thread; the XR thread only try-locks it.
   std::mutex estMutex;
@@ -7270,9 +5413,7 @@ void capture_start() {
     c.room = true;
     c.ambientFrames = 0;
     c.untilNs = 0;
-    c.casts = 0;
     c.any = false;
-    c.depthPending = false;
   }
   std::lock_guard lock{c.estMutex};
   capture_record_open_locked();
@@ -7321,28 +5462,6 @@ void capture_moved(XrVector3f p0, float y0, XrVector3f p1, float y1) {
 int capture_mode_locked() {
   const auto& c = g_capture;
   return c.requested || c.calibrating ? 1 : c.room && c.ambientOk ? 2 : 0;
-}
-
-// light_cast's: 1 while a capture's first frames are in, 2 ambient, 0 not.
-int capture_casting() {
-  std::lock_guard lock{g_capture.mutex};
-  const int mode = capture_mode_locked();
-  return mode == 1 ? (g_capture.untilNs != 0 || g_capture.calibrating ? 1 : 0) : mode == 2 && g_capture.any ? 2 : 0;
-}
-
-void capture_note_cast() {
-  std::lock_guard lock{g_capture.mutex};
-  ++g_capture.casts;
-}
-
-// The surface worker's: dropped while a make runs (a grid's takes long
-// enough to stall the placing surface; there are hits to spare).
-void capture_note_hit(const XrVector3f& origin, const XrVector3f& point) {
-  std::unique_lock lock{g_capture.estMutex, std::try_to_lock};
-  if (!lock.owns_lock())
-    return;
-  g_capture.est.addHit(rt(origin), rt(point));
-  g_capture.rec.hit(rt(origin), rt(point));
 }
 
 // The captured light at the points (room_frame, the XR thread): false while
@@ -7883,271 +6002,6 @@ void build_calibration_layers(CalLayers& out, int mode) {
   }
 }
 
-#ifdef XR_META_environment_depth
-// The room capture's depth (AURORA_XR_ROOM_DEPTH, on by default where the
-// runtime offers XR_META_environment_depth): while a capture runs, the
-// provider runs, and up to kRoomDepthHz images a second are read back (a
-// copy into a host buffer) and handed to Roomtone, view 0 (the left eye,
-// by the left camera) at 80x80, so the room's surfaces get a place
-// (docs/xr-room-depth-plan.md). Measured on a Quest 3 (e7df6af): 320x320 a
-// view, D16, nearZ / (1 - d) with rows from the bottom, 94x99 degrees; the
-// first image 128 ms after a 9 ms start; 0.25-0.3 ms an acquire; no
-// measurable cost in a four-CPU fight.
-constexpr int64_t kRoomDepthNs = 100'000'000;
-constexpr uint32_t kRoomDepthGrid = 80;
-
-struct RoomDepth {
-  bool tried = false, ok = false, running = false, first = false;
-  XrEnvironmentDepthProviderMETA provider = XR_NULL_HANDLE;
-  XrEnvironmentDepthSwapchainMETA swapchain = XR_NULL_HANDLE;
-  uint32_t w = 0, h = 0;
-  std::vector<VkImage> images;
-  VkBuffer buf = VK_NULL_HANDLE;
-  VkDeviceMemory mem = VK_NULL_HANDLE;
-  const uint16_t* mapped = nullptr;
-  VkCommandBuffer cmd = VK_NULL_HANDLE;
-  VkFence fence = VK_NULL_HANDLE;
-  bool pending = false; // a read-back in flight
-  XrEnvironmentDepthImageMETA copied{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_META};
-  int64_t copiedNs = 0, startNs = 0, acquireAtNs = 0, logNs = 0;
-  uint32_t acquired = 0, unavailable = 0, failed = 0, fed = 0;
-  int64_t acquireNs = 0, ageNs = 0;
-  std::vector<uint16_t> small;
-  PFN_xrCreateEnvironmentDepthProviderMETA createProvider = nullptr;
-  PFN_xrStartEnvironmentDepthProviderMETA start = nullptr;
-  PFN_xrStopEnvironmentDepthProviderMETA stop = nullptr;
-  PFN_xrCreateEnvironmentDepthSwapchainMETA createSwapchain = nullptr;
-  PFN_xrEnumerateEnvironmentDepthSwapchainImagesMETA enumerateImages = nullptr;
-  PFN_xrGetEnvironmentDepthSwapchainStateMETA getState = nullptr;
-  PFN_xrAcquireEnvironmentDepthImageMETA acquire = nullptr;
-  PFN_xrSetEnvironmentDepthHandRemovalMETA setHandRemoval = nullptr;
-} g_depth;
-
-bool room_depth_init() {
-  auto& d = g_depth;
-  d.createProvider = xr_proc<PFN_xrCreateEnvironmentDepthProviderMETA>("xrCreateEnvironmentDepthProviderMETA");
-  d.start = xr_proc<PFN_xrStartEnvironmentDepthProviderMETA>("xrStartEnvironmentDepthProviderMETA");
-  d.stop = xr_proc<PFN_xrStopEnvironmentDepthProviderMETA>("xrStopEnvironmentDepthProviderMETA");
-  d.createSwapchain = xr_proc<PFN_xrCreateEnvironmentDepthSwapchainMETA>("xrCreateEnvironmentDepthSwapchainMETA");
-  d.enumerateImages =
-      xr_proc<PFN_xrEnumerateEnvironmentDepthSwapchainImagesMETA>("xrEnumerateEnvironmentDepthSwapchainImagesMETA");
-  d.getState = xr_proc<PFN_xrGetEnvironmentDepthSwapchainStateMETA>("xrGetEnvironmentDepthSwapchainStateMETA");
-  d.acquire = xr_proc<PFN_xrAcquireEnvironmentDepthImageMETA>("xrAcquireEnvironmentDepthImageMETA");
-  d.setHandRemoval = xr_proc<PFN_xrSetEnvironmentDepthHandRemovalMETA>("xrSetEnvironmentDepthHandRemovalMETA");
-  if (!d.createProvider || !d.start || !d.stop || !d.createSwapchain || !d.enumerateImages || !d.getState ||
-      !d.acquire) {
-    Log.warn("Room depth: the extension's functions are missing");
-    return false;
-  }
-  XrEnvironmentDepthProviderCreateInfoMETA pci{XR_TYPE_ENVIRONMENT_DEPTH_PROVIDER_CREATE_INFO_META};
-  if (const XrResult r = d.createProvider(B.session, &pci, &d.provider); XR_FAILED(r)) {
-    Log.warn("Room depth: xrCreateEnvironmentDepthProviderMETA failed: {}", static_cast<int>(r));
-    return false;
-  }
-  XrEnvironmentDepthSwapchainCreateInfoMETA sci{XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_CREATE_INFO_META};
-  if (const XrResult r = d.createSwapchain(d.provider, &sci, &d.swapchain); XR_FAILED(r)) {
-    Log.warn("Room depth: xrCreateEnvironmentDepthSwapchainMETA failed: {}", static_cast<int>(r));
-    return false;
-  }
-  XrEnvironmentDepthSwapchainStateMETA st{XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_STATE_META};
-  if (XR_FAILED(d.getState(d.swapchain, &st)) || st.width < kRoomDepthGrid || st.height < kRoomDepthGrid)
-    return false;
-  d.w = st.width, d.h = st.height;
-  uint32_t n = 0;
-  if (XR_FAILED(d.enumerateImages(d.swapchain, 0, &n, nullptr)) || n == 0)
-    return false;
-  std::vector<XrSwapchainImageVulkan2KHR> imgs(n, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
-  if (XR_FAILED(d.enumerateImages(d.swapchain, n, &n, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data()))))
-    return false;
-  for (const auto& i : imgs)
-    d.images.push_back(i.image);
-  // Both views, D16.
-  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  bci.size = static_cast<VkDeviceSize>(d.w) * d.h * 2 * 2;
-  bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-  VK_TRY(vkCreateBuffer(B.dev, &bci, nullptr, &d.buf));
-  VkMemoryRequirements mr;
-  vkGetBufferMemoryRequirements(B.dev, d.buf, &mr);
-  VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-  mai.allocationSize = mr.size;
-  mai.memoryTypeIndex =
-      find_memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  if (mai.memoryTypeIndex == UINT32_MAX)
-    return false;
-  VK_TRY(vkAllocateMemory(B.dev, &mai, nullptr, &d.mem));
-  VK_TRY(vkBindBufferMemory(B.dev, d.buf, d.mem, 0));
-  void* p = nullptr;
-  VK_TRY(vkMapMemory(B.dev, d.mem, 0, VK_WHOLE_SIZE, 0, &p));
-  d.mapped = static_cast<const uint16_t*>(p);
-  VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-  cai.commandPool = B.pool;
-  cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cai.commandBufferCount = 1;
-  VK_TRY(vkAllocateCommandBuffers(B.dev, &cai, &d.cmd));
-  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  VK_TRY(vkCreateFence(B.dev, &fci, nullptr, &d.fence));
-  // The hands left out (the room behind them), as the camera's samples of
-  // a hand land on whatever depth is behind it anyway.
-  bool handRemoval = false;
-  if (d.setHandRemoval) {
-    XrEnvironmentDepthHandRemovalSetInfoMETA hi{XR_TYPE_ENVIRONMENT_DEPTH_HAND_REMOVAL_SET_INFO_META};
-    hi.enabled = XR_TRUE;
-    handRemoval = XR_SUCCEEDED(d.setHandRemoval(d.provider, &hi));
-  }
-  Log.info("Room depth: {}x{} depth, {} images, hand removal {}", d.w, d.h, n, handRemoval ? "on" : "off");
-  return true;
-}
-
-// The read-back's view 0, at kRoomDepthGrid a side, to the capture.
-void room_depth_feed() {
-  auto& d = g_depth;
-  const auto& im = d.copied;
-  const XrEnvironmentDepthImageViewMETA& v = im.views[0];
-  const uint32_t step = d.w / kRoomDepthGrid, stepY = d.h / kRoomDepthGrid;
-  d.small.resize(kRoomDepthGrid * kRoomDepthGrid);
-  for (uint32_t y = 0; y < kRoomDepthGrid; ++y)
-    for (uint32_t x = 0; x < kRoomDepthGrid; ++x)
-      d.small[y * kRoomDepthGrid + x] = d.mapped[(y * stepY + stepY / 2) * d.w + x * step + step / 2];
-  roomtone::DepthImage di;
-  di.depth = d.small.data();
-  di.width = di.height = di.stride = static_cast<int>(kRoomDepthGrid);
-  di.nearZ = im.nearZ;
-  di.farZ = im.farZ;
-  di.tanLeft = std::tan(v.fov.angleLeft), di.tanRight = std::tan(v.fov.angleRight);
-  di.tanUp = std::tan(v.fov.angleUp), di.tanDown = std::tan(v.fov.angleDown);
-  di.view = {rt(v.pose.orientation), rt(v.pose.position)};
-  di.timeNs = d.copiedNs;
-  // For the capture thread's next frame (the estimate may be mid-make).
-  std::lock_guard lock{g_capture.mutex};
-  g_capture.depthPx = d.small;
-  g_capture.depth = di;
-  g_capture.depth.depth = nullptr;
-  g_capture.depthPending = true;
-  ++d.fed;
-}
-
-#define VK_TRY_VOID(x)                                                                                                 \
-  do {                                                                                                                 \
-    VkResult r_ = (x);                                                                                                 \
-    if (r_ != VK_SUCCESS) {                                                                                            \
-      Log.error("{} failed: VkResult {}", #x, static_cast<int>(r_));                                                   \
-      d.ok = false;                                                                                                    \
-      return;                                                                                                          \
-    }                                                                                                                  \
-  } while (0)
-
-// Each frame between xrBeginFrame and xrEndFrame.
-void room_depth_frame(XrTime displayTime) {
-  auto& d = g_depth;
-  if (!B.envDepth)
-    return;
-  if (!d.tried) {
-    d.tried = true;
-    d.ok = room_depth_init();
-  }
-  if (!d.ok)
-    return;
-  int captureMode;
-  {
-    std::lock_guard lock{g_capture.mutex};
-    captureMode = capture_mode_locked();
-  }
-  const bool want = captureMode != 0;
-  const int64_t now = steady_ns();
-  if (want != d.running) {
-    const int64_t t0 = steady_ns();
-    const XrResult r = want ? d.start(d.provider) : d.stop(d.provider);
-    Log.info("Room depth: provider {} ({}, {:.2f} ms)", want ? "started" : "stopped", static_cast<int>(r),
-             (steady_ns() - t0) / 1e6);
-    if (XR_FAILED(r))
-      return;
-    d.running = want;
-    d.first = true;
-    d.startNs = now;
-  }
-  if (d.pending && vkGetFenceStatus(B.dev, d.fence) == VK_SUCCESS) {
-    d.pending = false;
-    room_depth_feed();
-  }
-  if (!d.running || d.pending || now - d.acquireAtNs < kRoomDepthNs)
-    return;
-  d.acquireAtNs = now;
-  XrEnvironmentDepthImageAcquireInfoMETA ai{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_ACQUIRE_INFO_META};
-  ai.space = B.space;
-  ai.displayTime = displayTime;
-  XrEnvironmentDepthImageTimestampMETA ts{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_TIMESTAMP_META};
-  XrEnvironmentDepthImageMETA im{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_META};
-  im.next = &ts;
-  im.views[0].type = im.views[1].type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META;
-  const XrResult r = d.acquire(d.provider, &ai, &im);
-  d.acquireNs += steady_ns() - now;
-  if (r == XR_ENVIRONMENT_DEPTH_NOT_AVAILABLE_META) {
-    ++d.unavailable;
-  } else if (XR_FAILED(r)) {
-    ++d.failed;
-  } else if (im.swapchainIndex < d.images.size()) {
-    ++d.acquired;
-    if (ts.captureTime > 0)
-      d.ageNs += displayTime - ts.captureTime;
-    if (d.first) {
-      d.first = false;
-      Log.info("Room depth: first image {:.0f} ms after the start", (now - d.startNs) / 1e6);
-    }
-    VK_TRY_VOID(vkResetFences(B.dev, 1, &d.fence));
-    VK_TRY_VOID(vkResetCommandBuffer(d.cmd, 0));
-    VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    VK_TRY_VOID(vkBeginCommandBuffer(d.cmd, &cbi));
-    const VkImage img = d.images[im.swapchainIndex];
-    VkImageMemoryBarrier b = barrier(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                     VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
-                                     VK_QUEUE_FAMILY_IGNORED, VK_IMAGE_ASPECT_DEPTH_BIT);
-    vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                         nullptr, 1, &b);
-    VkBufferImageCopy region{};
-    region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 2};
-    region.imageExtent = {d.w, d.h, 1};
-    vkCmdCopyImageToBuffer(d.cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buf, 1, &region);
-    b = barrier(img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                VK_IMAGE_ASPECT_DEPTH_BIT);
-    vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
-                         nullptr, 1, &b);
-    VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-    bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    bb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bb.buffer = d.buf;
-    bb.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &bb, 0,
-                         nullptr);
-    VK_TRY_VOID(vkEndCommandBuffer(d.cmd));
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &d.cmd;
-    VK_TRY_VOID(vkQueueSubmit(B.queue, 1, &si, d.fence));
-    d.copied = im;
-    d.copiedNs = now;
-    d.pending = true;
-  }
-  if (now - d.logNs >= 30'000'000'000) {
-    const uint32_t n = d.acquired + d.unavailable + d.failed;
-    if (d.logNs != 0 && n > 0)
-      Log.info("Room depth: {} acquires (new {}, not available {}, failed {}), {:.3f} ms each, images {:.1f} ms old, "
-               "{} fed",
-               n, d.acquired, d.unavailable, d.failed, d.acquireNs / 1e6 / n,
-               d.acquired > 0 ? d.ageNs / 1e6 / d.acquired : -1.0, d.fed);
-    d.logNs = now;
-    d.acquired = d.unavailable = d.failed = d.fed = 0;
-    d.acquireNs = d.ageNs = 0;
-  }
-}
-#undef VK_TRY_VOID
-#else
-void room_depth_frame(XrTime) {}
-#endif
-
-
 // The Light page's ROOM segment and RECAPTURE while a capture runs: the
 // seconds left (-1: none running).
 int capture_seconds_left() {
@@ -8475,13 +6329,6 @@ RoomFrame room_frame(const std::array<float, 16>& arena) {
 // the trigger (a pinch for a tracked hand) pick a tab or a choice and drag
 // a slider; Reset gives the page's settings back as they were without it.
 //
-// Tint, in mixed reality with the room's grade on (AURORA_XR_GRADE=1): the
-// tint as a colour in HSL (hue, tint: its saturation, light: its lightness;
-// that colour is the gains per channel) and the room's own saturation. The
-// room follows within about 100 ms. What it sets replaces the game's grade
-// for that stage until the app quits; each change is logged as a row for
-// s_grades (src/pc/xr_scene.c).
-//
 // Audio, which the game applies (aurora_xr_dev_audio; src/pc/spatial_audio.c):
 // spatial audio on, or bypassed for every sound to play plain stereo; the
 // music's level, to hear the rest without it.
@@ -8505,122 +6352,13 @@ RoomFrame room_frame(const std::array<float, 16>& arena) {
 // AURORA_XR_DEV_TOOLS_POS "dx,dy,dz,width" (0.3,-0.15,-0.55,0.36): where it
 // floats against the head, in meters.
 
-struct Hsl {
-  float h = 0.f, s = 0.f, l = 1.f; // hue in degrees
-};
-
-// Gains of 0 to 1 as HSL. A grey keeps `hue`, so the hue slider stays put.
-Hsl rgb_to_hsl(float r, float g, float b, float hue) {
-  r = std::clamp(r, 0.f, 1.f);
-  g = std::clamp(g, 0.f, 1.f);
-  b = std::clamp(b, 0.f, 1.f);
-  const float mx = std::max({r, g, b}), mn = std::min({r, g, b}), d = mx - mn;
-  Hsl c{hue, 0.f, (mx + mn) * 0.5f};
-  if (d < 1e-4f)
-    return c;
-  c.s = std::min(d / (1.f - std::fabs(2.f * c.l - 1.f)), 1.f);
-  c.h = mx == r ? 60.f * std::fmod((g - b) / d + 6.f, 6.f) : mx == g ? 60.f * ((b - r) / d + 2.f)
-                                                                   : 60.f * ((r - g) / d + 4.f);
-  return c;
-}
-
-std::array<float, 3> hsl_to_rgb(const Hsl& c) {
-  const float k = (1.f - std::fabs(2.f * c.l - 1.f)) * c.s;
-  const float hp = std::fmod(std::max(c.h, 0.f), 360.f) / 60.f;
-  const float x = k * (1.f - std::fabs(std::fmod(hp, 2.f) - 1.f));
-  const float m = c.l - k * 0.5f;
-  switch (static_cast<int>(hp)) {
-  case 0:
-    return {k + m, x + m, m};
-  case 1:
-    return {x + m, k + m, m};
-  case 2:
-    return {m, k + m, x + m};
-  case 3:
-    return {m, x + m, k + m};
-  case 4:
-    return {x + m, m, k + m};
-  default:
-    return {k + m, m, x + m};
-  }
-}
-
-// A 5x7 pixel font for the panel's labels, rows top to bottom.
-struct Glyph {
-  char c;
-  const char* rows;
-};
-constexpr Glyph kGlyphs[] = {
-    {'0', ".###.#...##..###.#.###..##...#.###."}, {'1', "..#...##....#....#....#....#...###."},
-    {'2', ".###.#...#....#...#...#...#...#####"}, {'3', "#####...#...#.....#....##...#.###."},
-    {'4', "...#...##..#.#.#..#.#####...#....#."}, {'5', "######....####.....#....##...#.###."},
-    {'6', "..##..#...#....####.#...##...#.###."}, {'7', "#####....#...#...#...#....#....#..."},
-    {'8', ".###.#...##...#.###.#...##...#.###."}, {'9', ".###.#...##...#.####....#...#..##.."},
-    {'A', ".###.#...##...#######...##...##...#"}, {'B', "####.#...##...#####.#...##...#####."},
-    {'C', ".###.#...##....#....#....#...#.###."}, {'D', "###..#..#.#...##...##...##..#.###.."},
-    {'E', "######....#....####.#....#....#####"}, {'F', "######....#....####.#....#....#...."},
-    {'G', ".###.#...##....#.####...##...#.####"}, {'H', "#...##...##...#######...##...##...#"},
-    {'I', ".###...#....#....#....#....#...###."}, {'J', "..###...#....#....#....#.#..#..##.."},
-    {'K', "#...##..#.#.#..##...#.#..#..#.#...#"}, {'L', "#....#....#....#....#....#....#####"},
-    {'M', "#...###.###.#.##.#.##...##...##...#"}, {'N', "#...##...###..##.#.##..###...##...#"},
-    {'O', ".###.#...##...##...##...##...#.###."}, {'P', "####.#...##...#####.#....#....#...."},
-    {'Q', ".###.#...##...##...##.#.##..#..##.#"}, {'R', "####.#...##...#####.#.#..#..#.#...#"},
-    {'S', ".#####....#.....###.....#....#####."}, {'T', "#####..#....#....#....#....#....#.."},
-    {'U', "#...##...##...##...##...##...#.###."}, {'V', "#...##...##...##...##...#.#.#...#.."},
-    {'W', "#...##...##...##.#.##.#.##.#.#.#.#."}, {'X', "#...##...#.#.#...#...#.#.#...##...#"},
-    {'Y', "#...##...#.#.#...#....#....#....#.."}, {'Z', "#####....#...#...#...#...#....#####"},
-    {'.', ".........................##...##..."}, {'-', "...............#####..............."},
-    {'x', "..........#...#.#.#...#...#.#.#...#"}, {':', "......##...##.......##...##........"},
-    {'_', "..............................#####"}, {'=', "..........#####.....#####.........."},
-    {'+', ".....""..#..""..#..""#####""..#..""..#.."".....",},
-};
-
-using Rgba = std::array<uint8_t, 4>;
-
-struct Canvas {
-  int w, h;
-  std::vector<uint8_t> px; // straight alpha, sRGB
-
-  Canvas(int width, int height) : w(width), h(height), px(static_cast<size_t>(width) * height * 4, 0) {}
-  void fill(int x0, int y0, int x1, int y1, Rgba c) {
-    for (int y = std::max(y0, 0); y < std::min(y1, h); ++y)
-      for (int x = std::max(x0, 0); x < std::min(x1, w); ++x)
-        std::memcpy(&px[(static_cast<size_t>(y) * w + x) * 4], c.data(), 4);
-  }
-  // Text at `scale` pixels per font pixel; returns where it ends.
-  int text(int x, int y, int scale, std::string_view s, Rgba c) {
-    for (char ch : s) {
-      for (const Glyph& g : kGlyphs) {
-        if (g.c != ch)
-          continue;
-        for (int r = 0; r < 7; ++r)
-          for (int col = 0; col < 5; ++col)
-            if (g.rows[r * 5 + col] == '#')
-              fill(x + col * scale, y + r * scale, x + (col + 1) * scale, y + (r + 1) * scale, c);
-      }
-      x += (ch == '.' ? 3 : 6) * scale; // a narrow point
-    }
-    return x;
-  }
-};
-
-Rgba linear_rgba(float r, float g, float b) {
-  return {static_cast<uint8_t>(std::lround(srgb_encode(r) * 255.f)),
-          static_cast<uint8_t>(std::lround(srgb_encode(g) * 255.f)),
-          static_cast<uint8_t>(std::lround(srgb_encode(b) * 255.f)), 255};
-}
-
 constexpr int kPanelW = 768, kPanelH = 520;
 constexpr int kTrackX0 = 170, kTrackX1 = 590, kTrackH = 30;
-constexpr int kRowY0 = 76, kRowStep = 86;
 constexpr int kResetX0 = 604, kResetX1 = 750, kResetY0 = 10, kResetY1 = 52;
-enum { kHue, kTint, kLight, kSat, kSliders };
-constexpr std::array<const char*, kSliders> kSliderNames{"HUE", "TINT", "LIGHT", "SAT"};
-constexpr std::array<float, kSliders> kSliderMax{360.f, 1.f, 1.f, 1.5f};
 
 // The pages, as tabs left of Reset.
-enum { kPageTint, kPageAudio, kPageMix, kPageLight, kPages };
-constexpr std::array<const char*, kPages> kPageNames{"TINT", "AUDIO", "STAGE", "LIGHT"};
+enum { kPageAudio, kPageMix, kPageLight, kPages };
+constexpr std::array<const char*, kPages> kPageNames{"AUDIO", "STAGE", "LIGHT"};
 constexpr int kTabX0 = 10, kTabW = 118, kTabGap = 8;
 
 // The Audio page: choices, a row each.
@@ -8664,9 +6402,8 @@ constexpr std::array<const char*, 4> kShadingNames{"VERTEX", "PIXEL", "FACET", "
 constexpr std::array<const char*, 4> kViewNames{"OFF", "LIT", "CLASS", "NORMALS"};
 constexpr std::array<const char*, 2> kProbeNames{"GRID", "LINE"};
 
-// What's under a laser: a tint slider (kHue..kSat), an Audio row (kAudio +
-// row), a tab (kTab + page), Reset, a Stage channel (kMixChan + channel),
-// its level, its graph or its Q, Recapture, a Light row (kLightRow + row),
+// What's under a laser: an Audio row (kAudio + row), a tab (kTab + page),
+// Reset, a Stage channel (kMixChan + channel), its level, its graph or its Q, Recapture, a Light row (kLightRow + row),
 // or -1.
 constexpr int kAudio = 10, kTab = 20, kReset = 30, kMixChan = 40, kMixLevel = 50, kMixGraph = 51, kMixQ = 52,
               kRecapture = 55, kLightRow = 60;
@@ -8677,10 +6414,8 @@ struct DevPanel {
   bool shown = false;
   XrPosef pose{{0.f, 0.f, 0.f, 1.f}, {}};
   float width = 0.36f;
-  int page = -1; // kPageTint or kPageAudio; -1 until first opened
-  bool tintUsable = false; // the grade is on and the room shows
-  int stage = -1;
-  std::array<float, kSliders> value{0.f, 0.f, 1.f, 1.f};
+  int page = -1; // a kPage; -1 until first opened
+  int stage = -1; // the stage playing as it opened (the logs')
   int hover = -1;      // a target
   int active = -1;     // the slider being dragged (a target)
   int activeHand = -1; // the hand dragging it
@@ -8718,33 +6453,12 @@ std::atomic<bool> g_devMixListening{false}; // the panel shows its Stage page
 
 bool dev_tools_wanted() {
   static const bool on = [] {
-    // The panel's first name, which also turned the grade on: no longer read.
+    // The panel's first name: no longer read.
     if (std::getenv("AURORA_XR_GRADE_PANEL") != nullptr)
-      Log.warn("AURORA_XR_GRADE_PANEL is no longer read: AURORA_XR_DEV_TOOLS=1 opens the dev tools panel, "
-               "AURORA_XR_GRADE=1 turns the room grade on");
+      Log.warn("AURORA_XR_GRADE_PANEL is no longer read: AURORA_XR_DEV_TOOLS=1 opens the dev tools panel");
     return env_flag("AURORA_XR_DEV_TOOLS", false);
   }();
   return on;
-}
-
-RoomGrade panel_grade() {
-  const auto rgb = hsl_to_rgb({P.value[kHue], P.value[kTint], P.value[kLight]});
-  return {rgb[0], rgb[1], rgb[2], P.value[kSat]};
-}
-
-void panel_from_grade(const RoomGrade& g) {
-  const Hsl c = rgb_to_hsl(g.r, g.g, g.b, P.value[kHue]);
-  P.value = {c.h, c.s, c.l, std::clamp(g.saturation, 0.f, kSliderMax[kSat])};
-  P.dirty = true;
-}
-
-void panel_log(const char* what) {
-  const RoomGrade g = panel_grade();
-  const float strength = grade_settings().strength;
-  Log.info("Room grade panel: {} stage 0x{:02X}: {{0x{:02X}, {:.2f}f, {:.2f}f, {:.2f}f, {:.2f}f}} (hue {:.0f}, tint "
-           "{:.2f}, light {:.2f}){}",
-           what, P.stage, P.stage, g.r, g.g, g.b, g.saturation, P.value[kHue], P.value[kTint], P.value[kLight],
-           strength != 1.f ? fmt::format(", shown at strength x{:.2f}", strength) : std::string{});
 }
 
 void audio_log() {
@@ -8766,52 +6480,8 @@ void draw_header(Canvas& c) {
     const int w = static_cast<int>(std::strlen(kPageNames[i])) * 18 - 3;
     c.text(x0 + (kTabW - w) / 2, kResetY0 + 11, 3, kPageNames[i], on ? text : dim);
   }
-  if (P.page == kPageTint)
-    c.text(kTabX0 + kPages * (kTabW + kTabGap) + 8, kResetY0 + 11, 3, fmt::format("0x{:02X}", P.stage), dim);
   c.fill(kResetX0, kResetY0, kResetX1, kResetY1, P.hover == kReset ? Rgba{70, 110, 150, 255} : Rgba{52, 56, 68, 255});
   c.text(kResetX0 + (kResetX1 - kResetX0 - 87) / 2, kResetY0 + 11, 3, "RESET", text);
-}
-
-void draw_tint(Canvas& c) {
-  const Rgba text{232, 236, 242, 255}, dim{150, 156, 168, 255}, lit{120, 200, 255, 255};
-  if (!P.tintUsable) {
-    c.text(18, kRowY0 + 10, 3, "THE ROOM TINT IS OFF.", text);
-    c.text(18, kRowY0 + 60, 3, "IT NEEDS MIXED REALITY AND", dim);
-    c.text(18, kRowY0 + 100, 3, "AURORA_XR_GRADE=1 AT LAUNCH.", dim);
-    return;
-  }
-  const Hsl tint{P.value[kHue], P.value[kTint], P.value[kLight]};
-  for (int i = 0; i < kSliders; ++i) {
-    const int y = kRowY0 + i * kRowStep;
-    c.text(18, y + 4, 3, kSliderNames[i], i == P.active ? lit : i == P.hover ? text : dim);
-    for (int x = kTrackX0; x < kTrackX1; ++x) {
-      const float t = static_cast<float>(x - kTrackX0) / static_cast<float>(kTrackX1 - kTrackX0 - 1);
-      std::array<float, 3> rgb;
-      if (i == kHue) {
-        rgb = hsl_to_rgb({t * 360.f, 1.f, 0.5f});
-      } else if (i == kTint) {
-        rgb = hsl_to_rgb({tint.h, t, 0.5f});
-      } else if (i == kLight) {
-        rgb = hsl_to_rgb({tint.h, tint.s, t});
-      } else {
-        // The tint's hue at full strength, desaturated toward its luminance.
-        const auto full = hsl_to_rgb({tint.h, 1.f, 0.5f});
-        const float y = 0.2126f * full[0] + 0.7152f * full[1] + 0.0722f * full[2];
-        const float k = t * kSliderMax[kSat];
-        for (int ch = 0; ch < 3; ++ch)
-          rgb[ch] = std::clamp(y + (full[ch] - y) * k, 0.f, 1.f);
-      }
-      c.fill(x, y, x + 1, y + kTrackH, linear_rgba(rgb[0], rgb[1], rgb[2]));
-    }
-    const int kx = kTrackX0 + static_cast<int>(std::lround(P.value[i] / kSliderMax[i] * (kTrackX1 - kTrackX0)));
-    c.fill(kx - 6, y - 9, kx + 6, y + kTrackH + 9, {10, 10, 12, 255});
-    c.fill(kx - 3, y - 6, kx + 3, y + kTrackH + 6, i == P.active ? lit : Rgba{250, 250, 250, 255});
-    c.text(kTrackX1 + 22, y + 4, 3, i == kHue ? fmt::format("{:.0f}", P.value[i]) : fmt::format("{:.2f}", P.value[i]),
-           text);
-  }
-  const RoomGrade g = panel_grade();
-  c.text(18, kPanelH - 44, 3, fmt::format("R {:.2f}  G {:.2f}  B {:.2f}", g.r, g.g, g.b), dim);
-  c.fill(kTrackX1 + 16, kPanelH - 56, kResetX1, kPanelH - 14, linear_rgba(g.r, g.g, g.b));
 }
 
 void draw_audio(Canvas& c) {
@@ -9134,9 +6804,7 @@ void draw_panel(Canvas& c) {
   c.fill(0, 0, kPanelW, kPanelH, {18, 20, 26, 225});
   c.fill(0, 0, kPanelW, 3, {90, 96, 110, 255});
   draw_header(c);
-  if (P.page == kPageTint)
-    draw_tint(c);
-  else if (P.page == kPageAudio)
+  if (P.page == kPageAudio)
     draw_audio(c);
   else if (P.page == kPageLight)
     draw_light(c);
@@ -9172,16 +6840,6 @@ int panel_target(float px, float py) {
       const float x0 = static_cast<float>(kTabX0 + i * (kTabW + kTabGap));
       if (px >= x0 && px < x0 + kTabW)
         return kTab + i;
-    }
-    return -1;
-  }
-  if (P.page == kPageTint) {
-    if (!P.tintUsable)
-      return -1;
-    for (int i = 0; i < kSliders; ++i) {
-      const float y = static_cast<float>(kRowY0 + i * kRowStep);
-      if (px >= kTrackX0 - 24 && px < kTrackX1 + 24 && py >= y - 22 && py < y + kTrackH + 22)
-        return i;
     }
     return -1;
   }
@@ -9364,16 +7022,6 @@ void panel_drag(int target, float px, float py) {
     }
     return;
   }
-  if (target < 0 || target >= kSliders)
-    return;
-  const float v = t * kSliderMax[target];
-  if (v != P.value[target]) {
-    P.value[target] = v;
-    P.dirty = true;
-    std::lock_guard lock{g_grade.mutex};
-    g_grade.panel[P.stage] = panel_grade();
-    set_grade_locked(g_grade.panel[P.stage]);
-  }
 }
 
 void panel_reset() {
@@ -9401,14 +7049,6 @@ void panel_reset() {
     mix_log();
     return;
   }
-  if (P.page == kPageTint) {
-    std::lock_guard lock{g_grade.mutex};
-    g_grade.panel.erase(P.stage);
-    set_grade_locked(g_grade.game);
-    panel_from_grade(g_grade.game);
-    Log.info("Room grade panel: stage 0x{:02X} back to the game's grade", P.stage);
-    return;
-  }
   {
     std::lock_guard lock{g_devAudio.mutex};
     g_devAudio.value = g_devAudio.defaults;
@@ -9418,9 +7058,7 @@ void panel_reset() {
 }
 
 void panel_released() {
-  if (P.active >= 0 && P.active < kSliders)
-    panel_log("set");
-  else if (P.active == kAudio + kMusic)
+  if (P.active == kAudio + kMusic)
     audio_log();
   else if (P.active == kMixLevel || P.active == kMixGraph || P.active == kMixQ)
     mix_log();
@@ -9430,15 +7068,10 @@ void panel_released() {
 
 // Each display frame, before the arena's grab: shows the panel while `show`,
 // and points, presses and drags on it. Marks the hands on it (Hand::onPanel).
-// `tintUsable`: the room's grade is on and the room shows.
-void update_dev_panel(bool show, bool tintUsable) {
+void update_dev_panel(bool show) {
   for (Hand& hand : G.hands) {
     hand.onPanel = false;
     hand.panelHit = -1.f;
-  }
-  if (tintUsable != P.tintUsable) {
-    P.tintUsable = tintUsable;
-    P.dirty = true;
   }
   if (show && !P.shown) {
     // Opened: to the right of where the head looks, facing it.
@@ -9451,12 +7084,10 @@ void update_dev_panel(bool show, bool tintUsable) {
     P.pose.orientation = facing(P.pose.position, B.head);
     if (P.page < 0) {
       std::lock_guard lock{g_room.mutex};
-      P.page = g_room.defaults.source != 0 ? kPageLight : tintUsable ? kPageTint : kPageAudio;
+      P.page = g_room.defaults.source != 0 ? kPageLight : kPageAudio;
     }
     P.dirty = true;
-    std::lock_guard lock{g_grade.mutex};
-    P.stage = g_grade.stage;
-    panel_from_grade(g_grade.grade);
+    P.stage = g_roomStage.load();
   }
   if (!show && P.active >= 0)
     panel_released();
@@ -9501,7 +7132,7 @@ void update_dev_panel(bool show, bool tintUsable) {
       P.dirty = true;
     } else if (panel_pressed(hand) &&
                (target == kAudio + kMusic || target == kMixLevel || target == kMixGraph || target == kMixQ ||
-                light_is_slider(target) || (target >= 0 && target < kSliders)) &&
+                light_is_slider(target)) &&
                P.active < 0) {
       if (target == kMixGraph)
         mix_grab(px, py);
@@ -9574,55 +7205,6 @@ void destroy_dev_panel() {
   P.image.swapchain = XR_NULL_HANDLE;
   P.shown = false;
   P.active = P.activeHand = -1;
-}
-
-// Full VR stops passthrough outright (the cameras stop, not just the layer),
-// mixed reality starts it again.
-void sync_passthrough() {
-  const bool want = g_passthroughWanted;
-  if (!B.passthrough || want == B.passthroughRunning)
-    return;
-  const auto fn = want ? B.startPassthrough : B.pausePassthrough;
-  if (!fn)
-    return;
-  XrResult r;
-  {
-    std::lock_guard lock{g_passthroughMutex};
-    r = fn(B.passthrough);
-  }
-  if (XR_FAILED(r)) {
-    Log.warn("Passthrough {} failed: XrResult {}", want ? "start" : "pause", static_cast<int>(r));
-    return;
-  }
-  B.passthroughRunning = want;
-  Log.info("Passthrough {}", want ? "on" : "off");
-}
-
-// The Guardian boundary is hidden while passthrough shows the room (the
-// runtime allows nothing else) and comes back in full VR.
-// XR_META_boundary_visibility; AURORA_XR_BOUNDARY=1 keeps it.
-void sync_boundary() {
-#ifdef XR_META_boundary_visibility
-  if (!B.requestBoundaryVisibility || !B.running)
-    return;
-  const bool want = B.passthroughRunning && g_passthroughWanted;
-  // Refused (no passthrough layer shown yet): try again about once a second.
-  static uint64_t retryAt = 0;
-  if (want == B.boundarySuppressed || B.framesShown < retryAt)
-    return;
-  B.boundarySuppressed = want;
-  const XrResult r = B.requestBoundaryVisibility(
-      B.session, want ? XR_BOUNDARY_VISIBILITY_SUPPRESSED_META : XR_BOUNDARY_VISIBILITY_NOT_SUPPRESSED_META);
-  if (r == XR_SUCCESS)
-    Log.info("Boundary {} requested", want ? "suppression" : "restore");
-  if (r == XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META || XR_FAILED(r)) {
-    static int warnings = 0;
-    if (warnings++ < 3)
-      Log.warn("Boundary {} refused: XrResult {}", want ? "suppression" : "restore", static_cast<int>(r));
-    B.boundarySuppressed = !want;
-    retryAt = B.framesShown + 72;
-  }
-#endif
 }
 
 void poll_tweaks() {
@@ -9905,24 +7487,12 @@ bool render_xr_frame() {
   const bool screenPointing = screenShown && B.focused;
   locate_hands(fs.predictedDisplayTime);
   // The dev tools panel, in a paused fight.
-  const bool roomWanted = B.passthroughLayer && B.passthroughRunning && g_passthroughWanted;
-  update_dev_panel(dev_tools_wanted() && pointing && g_fightPaused && placing == 0,
-                   roomWanted && B.hasColorLutExt);
+  update_dev_panel(dev_tools_wanted() && pointing && g_fightPaused && placing == 0);
   update_grab(fight ? Target::Arena : Target::Screen, pointing || screenPointing);
-  bool onPanel = false;
   for (Hand& hand : G.hands) {
-    if (hand.onPanel) {
+    if (hand.onPanel)
       hand.hit = hand.panelHit; // the laser ends on the panel
-      onPanel = true;
-    }
   }
-  // On the screen the grips stay Z unless a laser is on it.
-  const bool onScreen = screenPointing && std::any_of(G.hands.begin(), G.hands.end(), [](const Hand& h) {
-                          return h.engaged || h.clicking || h.inside || h.hit >= 0.f;
-                        });
-  B.pointerMode = pointing || onScreen;
-  // The triggers click the screen or the panel instead of pressing L and R.
-  B.triggersClick = onScreen || onPanel;
   // The surface under the stage is measured while it's being placed: the
   // hold before a fight, or a grab in a pause.
   const bool placingNow = fight && (placing > 0 || (G.target == Target::Arena && (G.oneHand >= 0 || G.twoHands)));
@@ -9943,45 +7513,31 @@ bool render_xr_frame() {
       Log.info("Room light calibration: off, the screen back");
     calibrating = g_calibrating.load();
   }
-  room_survey_apply();
-  spot_frame(fs.predictedDisplayTime);
-  room_depth_frame(fs.predictedDisplayTime);
   density_frame();
   behind_frame(fight && placing == 0 && calibrating == 0);
 
-  // The passthrough, the shadow, the HUD and the 3D view, the HUD on top in
-  // full VR, then the placing cards and the lasers.
+  // The shadow, the HUD and the 3D view, the HUD on top in full VR, then the
+  // placing cards and the lasers. The room itself is the display's: seen
+  // through it (additive or alpha-blended), not a layer of ours.
   std::array<const XrCompositionLayerBaseHeader*, 5 + kMaxPlacingLayers + kMaxPointerLayers> layers{};
   uint32_t layerCount = 0;
-  XrCompositionLayerPassthroughFB ptLayer{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
-  sync_passthrough();
-  sync_boundary();
-  const bool roomShown = B.passthroughLayer && B.passthroughRunning && g_passthroughWanted;
-  if (roomShown) {
-    ptLayer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    ptLayer.layerHandle = B.passthroughLayer;
-    layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ptLayer);
-  }
   // The blend mode follows the game's mixed reality / full VR choice
-  // (aurora_xr_set_passthrough); always opaque with XR_FB_passthrough.
+  // (aurora_xr_set_passthrough).
   const bool mixedReality = g_passthroughWanted;
   const XrEnvironmentBlendMode blend = pick_blend_mode(mixedReality);
   if (blend != B.blendMode) {
     Log.info("Environment blend mode: {} ({})", blend_mode_name(blend), mixedReality ? "mixed reality" : "full VR");
     B.blendMode = blend;
   }
-  // The stage's shadow darkens the room: passthrough's (Quest), or the room
-  // seen through an alpha-blended display. An additive display can't darken
-  // anything, so there it's off unless AURORA_XR_SURFACE_SHADOW=1.
+  // The stage's shadow darkens the room seen through an alpha-blended
+  // display. An additive display can't darken anything, so there it's off
+  // unless AURORA_XR_SURFACE_SHADOW=1.
   static const bool additiveShadow = env_flag("AURORA_XR_SURFACE_SHADOW", false);
-  const bool shadowRoom = roomShown || (!B.hasPassthroughExt && mixedReality &&
-                                        (blend == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND ||
-                                         (blend == XR_ENVIRONMENT_BLEND_MODE_ADDITIVE && additiveShadow)));
+  const bool shadowRoom = mixedReality && (blend == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND ||
+                                           (blend == XR_ENVIRONMENT_BLEND_MODE_ADDITIVE && additiveShadow));
   XrCompositionLayerQuad shadowQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
   XrCompositionLayerColorScaleBiasKHR shadowTint{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
   const bool shadow = build_shadow_layer(shadowQuad, shadowTint, fs.shouldRender && fight && shadowRoom);
-  // The room's grade, while a fight that isn't held for placing shows over it.
-  grade_frame(fight && placing == 0 && calibrating == 0 && roomShown);
   int shadowIndex = -1;
   std::array<XrCompositionLayerProjectionView, 2> projViews{};
   std::array<XrCompositionLayerSpaceWarpInfoFB, 2> spaceWarp{};
@@ -10159,7 +7715,8 @@ bool render_xr_frame() {
   {
     TraceSection trace{"xrEndFrame"};
     // A frame the runtime refuses (a layer it finds invalid) is ended again
-    // with the room alone, rather than ending the XR thread over it.
+    // with no layers (the room alone, through the display), rather than
+    // ending the XR thread over it.
     if (const XrResult r = xrEndFrame(B.session, &fei); XR_FAILED(r)) {
       static int refused = 0;
       if (refused++ < 5)
@@ -10173,7 +7730,7 @@ bool render_xr_frame() {
                            B.blendModes.end());
         fei.environmentBlendMode = pick_blend_mode(mixedReality);
       }
-      fei.layerCount = roomShown ? 1 : 0;
+      fei.layerCount = 0;
       XR_TRY(xrEndFrame(B.session, &fei));
     }
   }
@@ -10187,22 +7744,6 @@ bool render_xr_frame() {
     ++B.sectionWorst[worst];
   }
   ++B.framesShown;
-#ifdef XR_META_performance_metrics
-  // About twice a second: the compositor's GPU time per display frame.
-  if (B.queryPerfMetric && B.compositorGpuPath != XR_NULL_PATH && B.framesShown % 36 == 0) {
-    XrPerformanceMetricsCounterMETA c{XR_TYPE_PERFORMANCE_METRICS_COUNTER_META};
-    if (XR_SUCCEEDED(B.queryPerfMetric(B.session, B.compositorGpuPath, &c)) &&
-        (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_FLOAT_VALUE_VALID_BIT_META) && c.floatValue > 0.f) {
-      static bool logged = false;
-      if (!logged) {
-        Log.info("Compositor GPU time counter: {} (unit {})", c.floatValue, static_cast<int>(c.counterUnit));
-        logged = true;
-      }
-      if (c.counterUnit == XR_PERFORMANCE_METRICS_COUNTER_UNIT_MILLISECONDS_META)
-        g_compositorGpuMs = c.floatValue;
-    }
-  }
-#endif
 
   const double secs = std::chrono::duration<double>(now - B.statsStart).count();
   if (secs >= 10.0) {
@@ -10280,20 +7821,17 @@ void log_slots(const char* why) {
 
 // XR probe: the interaction profile the runtime made current for each hand
 // (XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED): which of create_input's
-// suggestions it took. Also whether either hand is a Touch controller now
-// (B.touchCurrent).
+// suggestions it took.
 void update_interaction_profiles() {
   if (!B.actionSet)
     return;
   std::string out;
-  bool touch = false;
   for (const char* user : {"/user/hand/left", "/user/hand/right"}) {
     XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
     std::string name = "none";
     if (XR_FAILED(xrGetCurrentInteractionProfile(B.session, path(user), &st))) {
       name = "unknown";
     } else if (st.interactionProfile != XR_NULL_PATH) {
-      touch |= st.interactionProfile == path("/interaction_profiles/oculus/touch_controller");
       char buf[XR_MAX_PATH_LENGTH];
       uint32_t len = 0;
       if (XR_SUCCEEDED(xrPathToString(B.instance, st.interactionProfile, sizeof buf, &len, buf)))
@@ -10301,7 +7839,6 @@ void update_interaction_profiles() {
     }
     out += fmt::format("{}{} {}", out.empty() ? "" : ", ", user, name);
   }
-  B.touchCurrent = touch;
   Log.info("XR probe: interaction profiles: {}", out);
 }
 
@@ -10321,13 +7858,6 @@ bool poll_events() {
         request_refresh_rate();
         request_performance_levels();
         update_pacing();
-#ifdef XR_META_performance_metrics
-        if (B.setPerfMetricsState && B.compositorGpuPath != XR_NULL_PATH) {
-          XrPerformanceMetricsStateMETA pm{XR_TYPE_PERFORMANCE_METRICS_STATE_META};
-          pm.enabled = XR_TRUE;
-          B.setPerfMetricsState(B.session, &pm);
-        }
-#endif
         B.statsStart = std::chrono::steady_clock::now();
       } else if (state == XR_SESSION_STATE_STOPPING) {
         XR_TRY(xrEndSession(B.session));
@@ -10353,20 +7883,12 @@ bool poll_events() {
       g_recenteredNs.store(monotonic_ns(), std::memory_order_relaxed);
       spot_recentered(e);
       surface_request(1000, true);
-      room_resurvey();
-    } else if (B.anchors && spot_event(ev)) {
-      // the stage spot's anchor
     } else if (ev.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
       update_pacing();
     } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
       update_interaction_profiles();
     } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
       return false;
-#ifdef XR_META_boundary_visibility
-    } else if (ev.type == XR_TYPE_EVENT_DATA_BOUNDARY_VISIBILITY_CHANGED_META) {
-      const auto vis = reinterpret_cast<const XrEventDataBoundaryVisibilityChangedMETA&>(ev).boundaryVisibility;
-      Log.info("Boundary {}", vis == XR_BOUNDARY_VISIBILITY_SUPPRESSED_META ? "hidden" : "shown");
-#endif
     }
     ev = {XR_TYPE_EVENT_DATA_BUFFER};
   }
@@ -10396,7 +7918,6 @@ bool setup() {
   if (!create_shadow_texture())
     Log.warn("The stage's shadow unavailable");
   start_surface_worker();
-  start_grade_worker();
   init_room_light();
   if (const char* dir = std::getenv("AURORA_XR_DUMP"); dir != nullptr && *dir != '\0')
     B.dumpDir = dir;
@@ -10411,9 +7932,7 @@ bool setup() {
 // Destroy everything the XR thread created, newest first. Dawn owns the
 // device and instance; the OpenXR instance outlives them (release_instance).
 void teardown() {
-  spot_destroy();
   stop_surface_worker();
-  stop_grade_worker();
   // Only our queue: Dawn may be submitting on its own, and vkDeviceWaitIdle
   // would need every queue externally synchronized.
   if (B.queue)
@@ -10472,12 +7991,6 @@ void teardown() {
     std::lock_guard lock{g_padMutex};
     g_padValid = false;
   }
-  if (B.passthroughLayer && B.destroyPassthroughLayer)
-    B.destroyPassthroughLayer(B.passthroughLayer);
-  if (B.passthrough && B.destroyPassthrough)
-    B.destroyPassthrough(B.passthrough);
-  B.passthroughLayer = XR_NULL_HANDLE;
-  B.passthrough = XR_NULL_HANDLE;
   // Dawn's textures over the swapchain images never touch them again: XR is
   // stopped (Phase::Failed or g_stop) before this runs.
   for (auto& st : g_streams) {
@@ -13085,27 +10598,21 @@ void shutdown() noexcept {
 
 } // namespace aurora::xr
 
-extern "C" void aurora_xr_set_rumble(bool on) {
-  aurora::xr::g_rumbleWanted.store(on, std::memory_order_relaxed);
-}
+// No-op: Android XR glasses have no controller haptics (the game's
+// Bluetooth gamepad rumbles through the platform's own pad path).
+extern "C" void aurora_xr_set_rumble(bool on) { (void)on; }
 
+// A neutral pad (no buttons, sticks centred, triggers released) while the
+// session is focused and its hand actions sync; false otherwise. Android XR
+// glasses have no controller buttons: the game's pad is a Bluetooth gamepad,
+// which it merges with this as it always has.
 extern "C" bool aurora_xr_get_pad(PADStatus* out) {
-  PADFightRaw raw;
   {
     std::lock_guard lock{aurora::xr::g_padMutex};
     if (!aurora::xr::g_padValid)
       return false;
-    raw = aurora::xr::g_touchRaw;
   }
-  // Through the fight mapping in a fight (PADSetFightMappingActive), the
-  // usual one otherwise: the sticks at full scale, the triggers' analog
-  // values as they are.
-  static aurora::pad::FightReader reader; // the game thread's
-  aurora::pad::fight_filter(PAD_FIGHT_DEVICE_TOUCH, reader, raw);
   *out = {};
-  aurora::pad::fight_compose(PAD_FIGHT_DEVICE_TOUCH, raw,
-                             PADFightMappingActive() ? nullptr : aurora::pad::fight_standard(PAD_FIGHT_DEVICE_TOUCH),
-                             127.f, 127.f, 0, *out);
   return true;
 }
 
@@ -13147,7 +10654,6 @@ extern "C" void aurora_xr_adopt_stage(void) {
   g_adoptedArena.scale /= g_stageScale;
   g_adoptedSet = true;
   g_stageArenas.clear();
-  g_spot.createWanted = true; // kept in the room (the stage spot's anchor)
   Log.info("Arena adopted as every stage's start: {:.2f},{:.2f},{:.2f}, yaw {:.0f} deg, scale {:.5f}",
            g_adoptedArena.pos.x, g_adoptedArena.pos.y, g_adoptedArena.pos.z, g_adoptedArena.yaw * 57.2958f,
            g_adoptedArena.scale);
@@ -13300,10 +10806,9 @@ extern "C" void aurora_xr_set_stage_top(float y) {
 
 namespace aurora::xr {
 namespace {
-// The capture's log line, as just made (under estMutex; casts from the
-// policy's).
-void capture_log(const char* what, uint32_t frames, uint32_t casts) {
-  Log.info("Room capture{}: {} frames, {} casts; {}", what, frames, casts, g_capture.est.summary());
+// The capture's log line, as just made (under estMutex).
+void capture_log(const char* what, uint32_t frames) {
+  Log.info("Room capture{}: {} frames; {}", what, frames, g_capture.est.summary());
 }
 
 // Asked of the capture thread's next poll (aurora_xr_room_capture_wanted):
@@ -13338,7 +10843,7 @@ extern "C" int aurora_xr_room_capture_wanted(void) {
   auto& c = g_capture;
   bool make, log;
   const char* what = "";
-  uint32_t frames = 0, casts;
+  uint32_t frames = 0;
   int mode;
   {
     std::lock_guard lock{c.mutex};
@@ -13358,7 +10863,6 @@ extern "C" int aurora_xr_room_capture_wanted(void) {
       what = " (calibration)";
       frames = 0;
     }
-    casts = c.casts;
     mode = capture_mode_locked();
   }
   {
@@ -13387,7 +10891,7 @@ extern "C" int aurora_xr_room_capture_wanted(void) {
       }
     }
     if (log)
-      capture_log(what, frames != 0 ? frames : c.est.frames(), casts);
+      capture_log(what, frames != 0 ? frames : c.est.frames());
   }
   return mode;
 }
@@ -13427,9 +10931,6 @@ extern "C" void aurora_xr_room_capture_frame(const float* rgb, int cols, int row
   }
   auto& c = g_capture;
   int mode;
-  bool haveDepth;
-  roomtone::DepthImage depth;
-  std::vector<uint16_t> depthPx;
   {
     std::lock_guard lock{c.mutex};
     mode = capture_mode_locked();
@@ -13437,22 +10938,12 @@ extern "C" void aurora_xr_room_capture_frame(const float* rgb, int cols, int row
       return;
     if (mode == 1 && c.untilNs == 0)
       c.untilNs = steady_ns() + kCaptureNs;
-    haveDepth = std::exchange(c.depthPending, false);
-    if (haveDepth) {
-      depth = c.depth;
-      depthPx.swap(c.depthPx);
-    }
   }
   roomtone::FrameResult r;
   {
     std::lock_guard lock{c.estMutex};
     if (!c.est.hasCamera())
       return;
-    if (haveDepth) {
-      depth.depth = depthPx.data();
-      c.est.addDepth(depth);
-      c.rec.depth(depth);
-    }
     const roomtone::Frame f{rgb, cols, rows, exposure_ms, iso, {rt(head), rt(headAt)}, steady_ns()};
     c.rec.frame(f);
     r = c.est.addFrame(f);
@@ -13533,24 +11024,17 @@ extern "C" bool aurora_xr_dev_mix(int stage, int channel, AuroraXrMixChannel* ou
   return true;
 }
 
+// No-op: the room's grade was a passthrough style (XR_FB_passthrough,
+// XR_META_passthrough_color_lut), and an optical see-through display shows
+// the room itself, which nothing can tint.
 extern "C" void aurora_xr_set_room_grade(float r, float g, float b, float saturation) {
-  using namespace aurora::xr;
-  std::lock_guard lock{g_grade.mutex};
-  g_grade.game = {std::max(r, 0.f), std::max(g, 0.f), std::max(b, 0.f), std::max(saturation, 0.f)};
-  // The grade panel's, while it has one for this stage.
-  const auto it = g_grade.panel.find(g_grade.stage);
-  set_grade_locked(it != g_grade.panel.end() ? it->second : g_grade.game);
+  (void)r, (void)g, (void)b, (void)saturation;
 }
 
 extern "C" void aurora_xr_set_stage(int stage, float x, float y, float z, float scale) {
   using namespace aurora::xr;
   surface_request(0, true); // another stage: what was under the last one isn't under it
   aurora::gfx::xr_room_fit_reset(); // and its baked light is another
-  {
-    std::lock_guard lock{g_grade.mutex};
-    g_grade.stage = stage;
-  }
-  aurora_xr_set_room_grade(1.f, 1.f, 1.f, 1.f);
   g_roomStage = stage;
   aurora::gfx::set_xr_roomtone_gloss(aurora::xr::roomtone().gloss > 0.f && aurora::xr::stage_gloss(stage) > 0.f);
   {
