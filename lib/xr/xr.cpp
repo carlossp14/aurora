@@ -6352,6 +6352,65 @@ RoomFrame room_frame(const std::array<float, 16>& arena) {
 // AURORA_XR_DEV_TOOLS_POS "dx,dy,dz,width" (0.3,-0.15,-0.55,0.36): where it
 // floats against the head, in meters.
 
+// A 5x7 pixel font for the panel's labels, rows top to bottom.
+struct Glyph {
+  char c;
+  const char* rows;
+};
+constexpr Glyph kGlyphs[] = {
+    {'0', ".###.#...##..###.#.###..##...#.###."}, {'1', "..#...##....#....#....#....#...###."},
+    {'2', ".###.#...#....#...#...#...#...#####"}, {'3', "#####...#...#.....#....##...#.###."},
+    {'4', "...#...##..#.#.#..#.#####...#....#."}, {'5', "######....####.....#....##...#.###."},
+    {'6', "..##..#...#....####.#...##...#.###."}, {'7', "#####....#...#...#...#....#....#..."},
+    {'8', ".###.#...##...#.###.#...##...#.###."}, {'9', ".###.#...##...#.####....#...#..##.."},
+    {'A', ".###.#...##...#######...##...##...#"}, {'B', "####.#...##...#####.#...##...#####."},
+    {'C', ".###.#...##....#....#....#...#.###."}, {'D', "###..#..#.#...##...##...##..#.###.."},
+    {'E', "######....#....####.#....#....#####"}, {'F', "######....#....####.#....#....#...."},
+    {'G', ".###.#...##....#.####...##...#.####"}, {'H', "#...##...##...#######...##...##...#"},
+    {'I', ".###...#....#....#....#....#...###."}, {'J', "..###...#....#....#....#.#..#..##.."},
+    {'K', "#...##..#.#.#..##...#.#..#..#.#...#"}, {'L', "#....#....#....#....#....#....#####"},
+    {'M', "#...###.###.#.##.#.##...##...##...#"}, {'N', "#...##...###..##.#.##..###...##...#"},
+    {'O', ".###.#...##...##...##...##...#.###."}, {'P', "####.#...##...#####.#....#....#...."},
+    {'Q', ".###.#...##...##...##.#.##..#..##.#"}, {'R', "####.#...##...#####.#.#..#..#.#...#"},
+    {'S', ".#####....#.....###.....#....#####."}, {'T', "#####..#....#....#....#....#....#.."},
+    {'U', "#...##...##...##...##...##...#.###."}, {'V', "#...##...##...##...##...#.#.#...#.."},
+    {'W', "#...##...##...##.#.##.#.##.#.#.#.#."}, {'X', "#...##...#.#.#...#...#.#.#...##...#"},
+    {'Y', "#...##...#.#.#...#....#....#....#.."}, {'Z', "#####....#...#...#...#...#....#####"},
+    {'.', ".........................##...##..."}, {'-', "...............#####..............."},
+    {'x', "..........#...#.#.#...#...#.#.#...#"}, {':', "......##...##.......##...##........"},
+    {'_', "..............................#####"}, {'=', "..........#####.....#####.........."},
+    {'+', ".....""..#..""..#..""#####""..#..""..#.."".....",},
+};
+
+using Rgba = std::array<uint8_t, 4>;
+
+struct Canvas {
+  int w, h;
+  std::vector<uint8_t> px; // straight alpha, sRGB
+
+  Canvas(int width, int height) : w(width), h(height), px(static_cast<size_t>(width) * height * 4, 0) {}
+  void fill(int x0, int y0, int x1, int y1, Rgba c) {
+    for (int y = std::max(y0, 0); y < std::min(y1, h); ++y)
+      for (int x = std::max(x0, 0); x < std::min(x1, w); ++x)
+        std::memcpy(&px[(static_cast<size_t>(y) * w + x) * 4], c.data(), 4);
+  }
+  // Text at `scale` pixels per font pixel; returns where it ends.
+  int text(int x, int y, int scale, std::string_view s, Rgba c) {
+    for (char ch : s) {
+      for (const Glyph& g : kGlyphs) {
+        if (g.c != ch)
+          continue;
+        for (int r = 0; r < 7; ++r)
+          for (int col = 0; col < 5; ++col)
+            if (g.rows[r * 5 + col] == '#')
+              fill(x + col * scale, y + r * scale, x + (col + 1) * scale, y + (r + 1) * scale, c);
+      }
+      x += (ch == '.' ? 3 : 6) * scale; // a narrow point
+    }
+    return x;
+  }
+};
+
 constexpr int kPanelW = 768, kPanelH = 520;
 constexpr int kTrackX0 = 170, kTrackX1 = 590, kTrackH = 30;
 constexpr int kResetX0 = 604, kResetX1 = 750, kResetY0 = 10, kResetY1 = 52;
@@ -7493,6 +7552,11 @@ bool render_xr_frame() {
     if (hand.onPanel)
       hand.hit = hand.panelHit; // the laser ends on the panel
   }
+  // On the screen a laser shows while a hand points at it, pinches or
+  // holds it.
+  const bool onScreen = screenPointing && std::any_of(G.hands.begin(), G.hands.end(), [](const Hand& h) {
+                          return h.engaged || h.clicking || h.inside || h.hit >= 0.f;
+                        });
   // The surface under the stage is measured while it's being placed: the
   // hold before a fight, or a grab in a pause.
   const bool placingNow = fight && (placing > 0 || (G.target == Target::Arena && (G.oneHand >= 0 || G.twoHands)));
