@@ -3412,6 +3412,7 @@ struct Hand {
   XrVector3f dir{0.f, 0.f, -1.f};
   XrVector3f touch{};                 // what reaches into the arena: the pinch, or the controller's tip
   bool held = false, wasHeld = false; // grip or pinch closed, with hysteresis
+  bool jointHeld = false, runtimeHeld = false; // a tracked hand's pinch by each source, each with its own hysteresis
   bool sel = false, wasSel = false;   // a controller's trigger pulled (a pinch is `held`), with hysteresis
   bool palmIn = false;                // a tracked hand's palm faces the head: not pointing
   bool inside = false;                // `touch` is in the arena's grab box (or on the screen's bar): a dot instead of a laser
@@ -3456,7 +3457,8 @@ Grab G;
 struct HandDiag {
   uint32_t frames = 0, tracked = 0, located = 0, jointsValid = 0, aimValid = 0, palmIn = 0, valid = 0, held = 0,
            onTarget = 0;
-  float minPinch = 1e9f, maxRuntimePinch = 0.f, minFacing = 2.f, maxFacing = -2.f, minAimDeg = 1e9f;
+  float minPinch = 1e9f, maxPinch = 0.f, minRuntimePinch = 2.f, maxRuntimePinch = 0.f, minFacing = 2.f,
+        maxFacing = -2.f, minAimDeg = 1e9f;
 };
 std::array<HandDiag, 2> g_handDiag;
 
@@ -3535,7 +3537,6 @@ bool locate_pinch(int h, XrTime time, Hand& hand) {
   if (!jointsValid && !runtime)
     return true; // seen but lost this frame: not valid, so any grab lets go
   hand.valid = true;
-  bool closed = false;
   if (jointsValid) {
     ++diag.jointsValid;
     hand.touch = (thumb.pose.position + index.pose.position) * 0.5f;
@@ -3546,16 +3547,23 @@ bool locate_pinch(int h, XrTime time, Hand& hand) {
     hand.dir = vnorm(hand.origin - shoulder);
     const float d = vlen(index.pose.position - thumb.pose.position);
     diag.minPinch = std::min(diag.minPinch, d);
-    closed = hand.held ? d < pinch_open() : d < pinch_close();
+    hand.jointHeld = hand.jointHeld ? d < pinch_open() : d < pinch_close();
+    diag.maxPinch = std::max(diag.maxPinch, d);
+  } else {
+    hand.jointHeld = false;
   }
   if (runtime) {
     hand.origin = aim.position;
     hand.dir = vnorm(qrot(aim.orientation, {0.f, 0.f, -1.f}));
     if (!jointsValid)
       hand.touch = hand.origin;
-    closed = closed || (hand.held ? runtimePinch > 0.35f : runtimePinch > 0.65f);
+    hand.runtimeHeld = hand.runtimeHeld ? runtimePinch > 0.35f : runtimePinch > 0.65f;
+    diag.minRuntimePinch = std::min(diag.minRuntimePinch, runtimePinch);
+  } else {
+    hand.runtimeHeld = false;
   }
-  hand.held = closed;
+  // Either source closes the pinch; it opens once both have.
+  hand.held = hand.jointHeld || hand.runtimeHeld;
   // A palm turned toward the face isn't pointing (as on the Quest's own
   // menus): no laser, and its pinches do nothing, until it turns away. The
   // palm faces along its joint's -Y. A hand already holding or clicking
@@ -3931,12 +3939,17 @@ void log_hand_diag() {
     if (d.frames > 0 && (d.tracked > 0 || d.valid > 0))
       Log.info("Hand {} ({} pointer, target {}): {} frames in focus; tracked {}, joints located {}, pinch joints "
                "valid {}, runtime aim {}, palm toward the head {}, pointer usable {}, pinch closed {}, laser on the "
-               "target {}; closest pinch {:.1f} cm, runtime pinch up to {:.2f}, palm facing {:.2f} to {:.2f}, "
-               "pointer off the target's center {:.0f} deg at best",
+               "target {}; pinch tips {} cm, runtime pinch {}, palm facing {}, pointer off the target's "
+               "center {} deg at best",
                h == 0 ? "left" : "right", runtime_pointer() ? "runtime" : "joint",
                G.target == Target::Screen ? "screen" : "arena", d.frames, d.tracked, d.located, d.jointsValid,
-               d.aimValid, d.palmIn, d.valid, d.held, d.onTarget, d.minPinch < 1e8f ? d.minPinch * 100.f : -1.f,
-               d.maxRuntimePinch, d.minFacing, d.maxFacing, d.minAimDeg < 1e8f ? d.minAimDeg : -1.f);
+               d.aimValid, d.palmIn, d.valid, d.held, d.onTarget,
+               d.minPinch < 1e8f ? fmt::format("{:.1f} to {:.1f}", d.minPinch * 100.f, d.maxPinch * 100.f)
+                                 : std::string("n/a"),
+               d.minRuntimePinch <= 1.f ? fmt::format("{:.2f} to {:.2f}", d.minRuntimePinch, d.maxRuntimePinch)
+                                        : std::string("n/a"),
+               d.minFacing <= 1.f ? fmt::format("{:.2f} to {:.2f}", d.minFacing, d.maxFacing) : std::string("n/a"),
+               d.minAimDeg < 1e8f ? fmt::format("{:.0f}", d.minAimDeg) : std::string("n/a"));
     d = {};
   }
 }
@@ -8101,9 +8114,12 @@ bool setup() {
   if (const char* dir = std::getenv("AURORA_XR_DUMP"); dir != nullptr && *dir != '\0')
     B.dumpDir = dir;
   // Not every exit path calls aurora::shutdown, so stop the XR thread from an
-  // exit handler too. It must be registered only now: exit handlers run in
-  // reverse order, and the runtime and Vulkan driver libraries loaded above
-  // register their own teardown, which has to run after ours.
+  // exit handler too, registered only now so that the teardown the runtime
+  // and Vulkan driver register while loading runs after it. That isn't
+  // enough on its own: Android XR's runtime creates statics later still
+  // (its head-pose stats, on the first located views), which exit() then
+  // destroyed under the running XR thread. The game shuts down before it
+  // exits (pc_exit) for that reason.
   std::atexit([] { shutdown(); });
   return true;
 }
