@@ -1973,6 +1973,17 @@ float action_float(XrAction a) {
   return XR_SUCCEEDED(xrGetActionStateFloat(B.session, &gi, &st)) && st.isActive ? st.currentState : 0.f;
 }
 
+// The same, telling an inactive action (no input reporting it: false, and
+// 0) from an active one reading 0.
+bool action_float_active(XrAction a, float& value) {
+  XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+  gi.action = a;
+  XrActionStateFloat st{XR_TYPE_ACTION_STATE_FLOAT};
+  const bool active = XR_SUCCEEDED(xrGetActionStateFloat(B.session, &gi, &st)) && st.isActive;
+  value = active ? st.currentState : 0.f;
+  return active;
+}
+
 // The hands' actions, synced each frame (XR thread). The pad it publishes
 // (aurora_xr_get_pad) is neutral: Android XR glasses have no controller
 // buttons (the game's pad is a Bluetooth gamepad), but the game merges this
@@ -3419,6 +3430,7 @@ struct Hand {
   bool held = false, wasHeld = false; // grip or pinch closed, with hysteresis
   bool jointHeld = false, runtimeHeld = false; // a tracked hand's pinch as each source reads it, each with its own
                                                // hysteresis, before the low-hand gate (`held` is after it)
+  int pinchGap = 0;                   // display frames the runtime's pinch action has been inactive (read_runtime_pinch)
   bool low = false;                   // a bare hand held low (resting, or on the gamepad): not pointing
   bool stalePinch = false;            // a pinch closed while low, or when the joints found the hand again:
                                       // doesn't count until it opens
@@ -3556,11 +3568,11 @@ bool locate_aim(int h, XrTime time, XrPosef& pose) {
 // click it already had (engaged, clicking, backing) carries on, laser and
 // all, as with a palm turned in: lowering a hand doesn't drop the stage or
 // end a click, until it goes 20 cm further down (to the lap, the gamepad's
-// place: fingers curling round it there would otherwise drag the stage down
-// with them), where it lets go too. A pinch closed while low (and not holding) doesn't count once
-// the hand is raised until it opens, so bringing the pad up isn't a press.
-// The sources' own readings (jointHeld, runtimeHeld) keep their hysteresis,
-// for that and for the log.
+// place: fingers curling round it there would otherwise drag the stage
+// down with them), where it lets go too. A pinch closed while low (and not
+// holding) doesn't count once the hand is raised until it opens, so
+// bringing the pad up isn't a press. The sources' own readings (jointHeld,
+// runtimeHeld) keep their hysteresis, for that and for the log.
 void gate_low_hand(Hand& hand, bool pinched, HandDiag& diag) {
   bool deep = false;
   if (const float lowAt = hand_low_drop(); lowAt > 0.f) {
@@ -3579,6 +3591,26 @@ void gate_low_hand(Hand& hand, bool pinched, HandDiag& diag) {
   hand.held = pinched && !hand.stalePinch;
   if (hand.low && !holding)
     hand.valid = false;
+}
+
+// The runtime's pinch (the grab action: XR_EXT_hand_interaction's
+// pinch_ext/value), read every frame it is used, into runtimeHeld with
+// hysteresis: it closes above 0.65 and opens below 0.35, whether or not the
+// aim pose was found this frame. While the action is inactive (the runtime
+// reports no input for it) the last reading holds for up to 8 display
+// frames, so a short dropout isn't a let-go and a new press, then it opens.
+// True: active, with its value.
+bool read_runtime_pinch(int h, Hand& hand, float& value) {
+  const bool active = action_float_active(B.grab[h], value);
+  if (active) {
+    hand.pinchGap = 0;
+    hand.runtimeHeld = hand.runtimeHeld ? value > 0.35f : value > 0.65f;
+  } else if (hand.pinchGap < 8) {
+    ++hand.pinchGap;
+  } else {
+    hand.runtimeHeld = false;
+  }
+  return active;
 }
 
 // An articulated hand's pinch and laser, while hand tracking sees the hand
@@ -3609,9 +3641,14 @@ bool locate_pinch(int h, XrTime time, Hand& hand) {
       (thumb.locationFlags & index.locationFlags & knuckle.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
   XrPosef aim{};
   const bool runtime = runtime_pointer() && locate_aim(h, time, aim);
-  const float runtimePinch = runtime ? action_float(B.grab[h]) : 0.f;
+  float runtimePinch = 0.f;
+  if (!runtime_pointer()) {
+    hand.runtimeHeld = false;
+  } else if (read_runtime_pinch(h, hand, runtimePinch)) {
+    diag.minRuntimePinch = std::min(diag.minRuntimePinch, runtimePinch);
+    diag.maxRuntimePinch = std::max(diag.maxRuntimePinch, runtimePinch);
+  }
   diag.aimValid += runtime;
-  diag.maxRuntimePinch = std::max(diag.maxRuntimePinch, runtimePinch);
   if (!jointsValid && !runtime)
     return true; // seen but lost this frame: not valid, so any grab lets go
   hand.valid = true;
@@ -3635,14 +3672,10 @@ bool locate_pinch(int h, XrTime time, Hand& hand) {
     hand.dir = vnorm(qrot(aim.orientation, {0.f, 0.f, -1.f}));
     if (!jointsValid)
       hand.touch = hand.origin;
-    hand.runtimeHeld = hand.runtimeHeld ? runtimePinch > 0.35f : runtimePinch > 0.65f;
-    diag.minRuntimePinch = std::min(diag.minRuntimePinch, runtimePinch);
-  } else if (!runtime_pointer()) {
-    hand.runtimeHeld = false;
   }
   // (With the runtime's pointer but its aim pose not found this frame, the
-  // joints' laser fills in and the runtime's pinch keeps its last reading,
-  // so a hold doesn't let go and grab again, nor a click repeat.)
+  // joints' laser fills in and the runtime's pinch is still read: an open
+  // hand lets go; read_runtime_pinch bridges only a short dropout.)
   // The pinch as its sources read it: the runtime's, or either of the two
   // where the joints pinch too (then it opens once both have). The low-hand
   // gate below decides whether it counts (`held`).
@@ -3674,6 +3707,7 @@ void locate_hands(XrTime time) {
   for (int h = 0; h < 2; ++h) {
     Hand& hand = G.hands[h];
     const bool wasTracked = hand.tracked;
+    const bool wasValid = hand.valid;
     hand.wasHeld = hand.held;
     hand.wasSel = hand.sel;
     hand.valid = false;
@@ -3699,31 +3733,45 @@ void locate_hands(XrTime time) {
         hand.dir = vnorm(qrot(loc.pose.orientation, {0.f, 0.f, -1.f}));
         hand.touch = hand.origin;
       }
-      const float grip = action_float(B.grab[h]);
       // No trigger on bare hands: with XR_EXT_hand_interaction's hands (no
       // joints) the pinch that grabs also clicks, and it goes through the
       // low-hand gate as a tracked hand's does, by its aim pose (`touch`).
-      // Its reading is kept as runtimeHeld, the same action locate_pinch
-      // reads, so a pinch carries over between the two.
+      // Its reading is kept as runtimeHeld (read_runtime_pinch), the same
+      // action locate_pinch reads, so a pinch carries over between the two.
+      // This branch is for the XREAL Aura, which has no motion controllers:
+      // with the extension present, this path is taken to be a bare hand (a
+      // runtime with both would gate its controllers the same way).
       hand.sel = false;
       if (B.hasHandInteractionExt) {
-        hand.runtimeHeld = hand.runtimeHeld ? grip > 0.35f : grip > 0.65f;
-        if (hand.valid)
+        float pinch = 0.f;
+        read_runtime_pinch(h, hand, pinch);
+        // A hand first seen here (neither tracked nor valid last frame)
+        // already pinched: not a press until it opens, as when the joints
+        // find a hand again.
+        if (!wasTracked && !wasValid)
+          hand.stalePinch = true;
+        if (hand.valid) {
           gate_low_hand(hand, hand.runtimeHeld, g_handDiag[h]);
-        else
+        } else {
+          if (!hand.runtimeHeld)
+            hand.stalePinch = false;
           hand.held = hand.runtimeHeld && !hand.stalePinch;
+        }
         hand.sel = hand.held;
         // Joints lost mid-pinch: the same pinch carrying on, not a new press.
         if (wasTracked && hand.wasHeld)
           hand.wasSel = hand.sel;
       } else {
+        const float grip = action_float(B.grab[h]);
         hand.held = hand.held ? grip > 0.35f : grip > 0.65f;
       }
-    } else if (!wasTracked) {
+    } else if (!wasTracked &&
+               !(B.hasHandInteractionExt && hand.wasHeld && (hand.engaged || hand.clicking || hand.backing))) {
       // Put the controller down, or the joints found the hand again: the
       // pinch starts open, and one already closed (the runtime's reading
       // carries over) doesn't count until it opens, or the next frame would
-      // be a new press.
+      // be a new press. A bare hand that was holding through the no-joints
+      // path (the same pinch action) carries on instead.
       hand.held = false;
       hand.stalePinch = true;
     }
