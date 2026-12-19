@@ -31,8 +31,20 @@ constexpr int32_t k_minMappingsFileVersion = 3;
 // (it was 80%), tap jump's 0.6625 at 53%, the rim from 80% outward in every
 // direction. Full at 80 also left right and up one unit short of the rim
 // (32767 * 80 / 32768 = 79), where UCF's 1.0 cardinals never fire.
+//
+// The Switch Online GameCube controller (pid 0x2073) takes these too: SDL
+// scales its sticks by the controller's own calibration (SDL_hidapi_switch2.c,
+// MapJoystickAxis), so it has no fixed native unit to go back to, and its
+// full push is its gate, as on any pad.
 constexpr int k_mainStickReach = 100;
 constexpr int k_cStickReach = 92;
+// A GameCube controller on Nintendo's adapter (m_isGameCube) comes back 1:1
+// instead: SDL's driver (SDL_hidapi_gamecube.c, ResetAxisRange and READ_AXIS)
+// maps the raw byte's 128 - 88 .. 128 + 88 onto the whole axis, both sticks,
+// so 88 undoes it and the game gets the controller's own values, as on the
+// console. SDL widens that span to any value it sees past it, after which a
+// unit reads slightly short of 1:1; the rim, past Melee's 80, is unaffected.
+constexpr int k_gcAdapterReach = 88;
 
 std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsStandard{{
     {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_A},
@@ -878,24 +890,27 @@ u32 PADRead(PADStatus* status) {
       const auto ylPos = _get_axis_value(controller, PAD_AXIS_LEFT_Y_POS);
       const auto ylNeg = _get_axis_value(controller, PAD_AXIS_LEFT_Y_NEG);
 
+      const int mainReach = controller->m_isGameCube ? k_gcAdapterReach : k_mainStickReach;
+      const int cReach = controller->m_isGameCube ? k_gcAdapterReach : k_cStickReach;
+
       // Each binding describes one half-axis; ignore movement in the opposite
       // direction so a button binding and an analog binding have the same range.
       auto xl = static_cast<Sint16>(std::max<int>(0, xlPos) - std::max<int>(0, xlNeg));
       auto yl = static_cast<Sint16>(std::max<int>(0, ylPos) - std::max<int>(0, ylNeg));
       if (controller->m_deadZones.useDeadzones) {
         if (std::abs(xl) > controller->m_deadZones.stickDeadZone) {
-          xl = std::clamp((xl * k_mainStickReach) / 32768, -k_mainStickReach, k_mainStickReach);
+          xl = std::clamp((xl * mainReach) / 32768, -mainReach, mainReach);
         } else {
           xl = 0;
         }
         if (std::abs(yl) > controller->m_deadZones.stickDeadZone) {
-          yl = std::clamp((yl * k_mainStickReach) / 32768, -k_mainStickReach, k_mainStickReach);
+          yl = std::clamp((yl * mainReach) / 32768, -mainReach, mainReach);
         } else {
           yl = 0;
         }
       } else {
-        xl = std::clamp((xl * k_mainStickReach) / 32768, -k_mainStickReach, k_mainStickReach);
-        yl = std::clamp((yl * k_mainStickReach) / 32768, -k_mainStickReach, k_mainStickReach);
+        xl = std::clamp((xl * mainReach) / 32768, -mainReach, mainReach);
+        yl = std::clamp((yl * mainReach) / 32768, -mainReach, mainReach);
       }
 
       status[i].stickX = static_cast<int8_t>(xl);
@@ -910,19 +925,19 @@ u32 PADRead(PADStatus* status) {
       auto yr = static_cast<Sint16>(std::max<int>(0, yrPos) - std::max<int>(0, yrNeg));
       if (controller->m_deadZones.useDeadzones) {
         if (std::abs(xr) > controller->m_deadZones.substickDeadZone) {
-          xr = std::clamp((xr * k_cStickReach) / 32768, -k_cStickReach, k_cStickReach);
+          xr = std::clamp((xr * cReach) / 32768, -cReach, cReach);
         } else {
           xr = 0;
         }
 
         if (std::abs(yr) > controller->m_deadZones.substickDeadZone) {
-          yr = std::clamp((yr * k_cStickReach) / 32768, -k_cStickReach, k_cStickReach);
+          yr = std::clamp((yr * cReach) / 32768, -cReach, cReach);
         } else {
           yr = 0;
         }
       } else {
-        xr = std::clamp((xr * k_cStickReach) / 32768, -k_cStickReach, k_cStickReach);
-        yr = std::clamp((yr * k_cStickReach) / 32768, -k_cStickReach, k_cStickReach);
+        xr = std::clamp((xr * cReach) / 32768, -cReach, cReach);
+        yr = std::clamp((yr * cReach) / 32768, -cReach, cReach);
       }
 
       status[i].substickX = static_cast<int8_t>(xr);
@@ -959,8 +974,8 @@ u32 PADRead(PADStatus* status) {
       // suppressed, through the usual table without it.
       if (!controller->m_isGameCube) {
         PADFightRaw raw{};
-        raw.stick[0][0] = xl / float(k_mainStickReach), raw.stick[0][1] = yl / float(k_mainStickReach);
-        raw.stick[1][0] = xr / float(k_cStickReach), raw.stick[1][1] = yr / float(k_cStickReach);
+        raw.stick[0][0] = xl / float(mainReach), raw.stick[0][1] = yl / float(mainReach);
+        raw.stick[1][0] = xr / float(cReach), raw.stick[1][1] = yr / float(cReach);
         raw.analog[0] = static_cast<u8>(std::min<int>(tl, 255));
         raw.analog[1] = static_cast<u8>(std::min<int>(tr, 255));
         raw.start = SDL_GetGamepadButton(controller->m_controller, SDL_GAMEPAD_BUTTON_START);
@@ -992,7 +1007,7 @@ u32 PADRead(PADStatus* status) {
           const u32 ext = status[i].extButton;
           aurora::pad::fight_compose(PAD_FIGHT_DEVICE_GAMEPAD, raw,
                                      fight ? nullptr : aurora::pad::fight_standard(PAD_FIGHT_DEVICE_GAMEPAD),
-                                     float(k_mainStickReach), float(k_cStickReach), 180, status[i]);
+                                     float(mainReach), float(cReach), 180, status[i]);
           status[i].extButton = ext;
         }
       }
@@ -1937,6 +1952,9 @@ PADControllerType PADGetControllerType(const u32 port) {
   }
 
   auto type = SDL_GetGamepadType(ctrl->m_controller);
+  if (type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && ctrl->m_pid == 0x2073) {
+    return PAD_TYPE_NSO_GAMECUBE; // as PADGetControllerTypeForIndex
+  }
   return static_cast<PADControllerType>(type);
 }
 
