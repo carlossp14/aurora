@@ -350,6 +350,15 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
       SDL_CloseGamepad(ctrl);
       return -1;
     }
+    if (controller.m_vid == 0x3318 /* XREAL */) {
+      // The same on the XREAL Aura: its own input ("XREAL AURA", the puck and
+      // glasses) shows up as a gamepad, connects first and took port 1 from the
+      // player's Bluetooth pad, leaving port 1 a pad nobody can press. Hands
+      // come through OpenXR, and the player's pad is the game's.
+      Log.info("Ignoring XREAL input device '{}'", SDL_GetGamepadName(ctrl) != nullptr ? SDL_GetGamepadName(ctrl) : "unknown");
+      SDL_CloseGamepad(ctrl);
+      return -1;
+    }
 #endif
     controller.m_isGameCube = controller.m_vid == 0x057E && controller.m_pid == 0x0337;
     if (controller.m_isGameCube ||
