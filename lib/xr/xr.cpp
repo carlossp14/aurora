@@ -3445,15 +3445,63 @@ struct Grab {
 };
 Grab G;
 
+// Hand input, counted per hand over each stats period and logged with the
+// display fps line (log_hand_diag), to tune hands on a new headset from one
+// session's log: frames in focus, and in how many the hand was tracked, its
+// joints located, its pinch joints valid, the runtime's aim pose found, its
+// palm toward the head, the pointer usable, the pinch closed, and the laser
+// on the target; the closest the thumb and index tips came, the runtime's
+// strongest pinch, the palm's facing range, and how near the pointer came
+// to aiming at the target's center.
+struct HandDiag {
+  uint32_t frames = 0, tracked = 0, located = 0, jointsValid = 0, aimValid = 0, palmIn = 0, valid = 0, held = 0,
+           onTarget = 0;
+  float minPinch = 1e9f, maxRuntimePinch = 0.f, minFacing = 2.f, maxFacing = -2.f, minAimDeg = 1e9f;
+};
+std::array<HandDiag, 2> g_handDiag;
+
 // The Back button shows while a hand, rather than a controller, is seen:
 // controllers have B.
 bool back_shown() {
   return std::any_of(G.hands.begin(), G.hands.end(), [](const Hand& h) { return h.tracked; });
 }
 
-// Thumb and index tips closer than kPinchClose (meters) close a pinch;
-// farther than kPinchOpen open it.
-constexpr float kPinchClose = 0.02f, kPinchOpen = 0.035f;
+// Thumb and index tips closer than the close distance (meters) close a
+// pinch; farther than the open distance open it. The Quest's values:
+// AURORA_XR_PINCH_CLOSE and AURORA_XR_PINCH_OPEN tune them for another
+// headset's tracking.
+float pinch_close() {
+  static const float v = std::clamp(env_float("AURORA_XR_PINCH_CLOSE", 0.02f), 0.005f, 0.08f);
+  return v;
+}
+float pinch_open() {
+  static const float v = std::clamp(env_float("AURORA_XR_PINCH_OPEN", 0.035f), pinch_close() + 0.005f, 0.1f);
+  return v;
+}
+
+// A tracked hand points and pinches as the runtime itself reads it
+// (XR_EXT_hand_interaction's aim pose and pinch), which Android XR tunes for
+// its glasses and uses for its own UI, rather than by the joints' estimate
+// from an assumed shoulder through the index knuckle (written for the
+// Quest). A pinch the joints see closing counts too. AURORA_XR_JOINT_POINTER=1
+// goes back to the joints alone.
+bool runtime_pointer() {
+  static const bool v = B.hasHandInteractionExt && !env_flag("AURORA_XR_JOINT_POINTER", false);
+  return v;
+}
+
+// A hand's aim pose (the runtime's pointer), when the runtime gives one.
+bool locate_aim(int h, XrTime time, XrPosef& pose) {
+  if (!B.aimSpace[h])
+    return false;
+  XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+  constexpr XrSpaceLocationFlags kValid =
+      XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+  if (XR_FAILED(xrLocateSpace(B.aimSpace[h], B.space, time, &loc)) || (loc.locationFlags & kValid) != kValid)
+    return false;
+  pose = loc.pose;
+  return true;
+}
 
 // An articulated hand's pinch and laser, while hand tracking sees the hand
 // (on Quest, whenever that controller is put down). False: use the
@@ -3472,29 +3520,56 @@ bool locate_pinch(int h, XrTime time, Hand& hand) {
   if (XR_FAILED(B.locateHandJoints(B.handTrackers[h], &li, &locs)) || !locs.isActive)
     return false;
   hand.tracked = true;
+  HandDiag& diag = g_handDiag[h];
+  ++diag.located;
   const auto& thumb = joints[XR_HAND_JOINT_THUMB_TIP_EXT];
   const auto& index = joints[XR_HAND_JOINT_INDEX_TIP_EXT];
   const auto& knuckle = joints[XR_HAND_JOINT_INDEX_PROXIMAL_EXT];
-  if (!(thumb.locationFlags & index.locationFlags & knuckle.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
+  const bool jointsValid =
+      (thumb.locationFlags & index.locationFlags & knuckle.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+  XrPosef aim{};
+  const bool runtime = runtime_pointer() && locate_aim(h, time, aim);
+  const float runtimePinch = runtime ? action_float(B.grab[h]) : 0.f;
+  diag.aimValid += runtime;
+  diag.maxRuntimePinch = std::max(diag.maxRuntimePinch, runtimePinch);
+  if (!jointsValid && !runtime)
     return true; // seen but lost this frame: not valid, so any grab lets go
   hand.valid = true;
-  hand.touch = (thumb.pose.position + index.pose.position) * 0.5f;
-  const XrVector3f fwd = qrot(B.headOrientation, {0.f, 0.f, -1.f});
-  const XrVector3f right = vnorm({-fwd.z, 0.f, fwd.x});
-  const XrVector3f shoulder = B.head + XrVector3f{0.f, -0.15f, 0.f} + right * (h == 0 ? -0.18f : 0.18f);
-  hand.origin = knuckle.pose.position;
-  hand.dir = vnorm(hand.origin - shoulder);
-  const float d = vlen(index.pose.position - thumb.pose.position);
-  hand.held = hand.held ? d < kPinchOpen : d < kPinchClose;
+  bool closed = false;
+  if (jointsValid) {
+    ++diag.jointsValid;
+    hand.touch = (thumb.pose.position + index.pose.position) * 0.5f;
+    const XrVector3f fwd = qrot(B.headOrientation, {0.f, 0.f, -1.f});
+    const XrVector3f right = vnorm({-fwd.z, 0.f, fwd.x});
+    const XrVector3f shoulder = B.head + XrVector3f{0.f, -0.15f, 0.f} + right * (h == 0 ? -0.18f : 0.18f);
+    hand.origin = knuckle.pose.position;
+    hand.dir = vnorm(hand.origin - shoulder);
+    const float d = vlen(index.pose.position - thumb.pose.position);
+    diag.minPinch = std::min(diag.minPinch, d);
+    closed = hand.held ? d < pinch_open() : d < pinch_close();
+  }
+  if (runtime) {
+    hand.origin = aim.position;
+    hand.dir = vnorm(qrot(aim.orientation, {0.f, 0.f, -1.f}));
+    if (!jointsValid)
+      hand.touch = hand.origin;
+    closed = closed || (hand.held ? runtimePinch > 0.35f : runtimePinch > 0.65f);
+  }
+  hand.held = closed;
   // A palm turned toward the face isn't pointing (as on the Quest's own
   // menus): no laser, and its pinches do nothing, until it turns away. The
   // palm faces along its joint's -Y. A hand already holding or clicking
-  // keeps going.
+  // keeps going. The runtime's pointer is its own judgment of pointing, so
+  // only the joints' estimate is checked.
   const auto& palm = joints[XR_HAND_JOINT_PALM_EXT];
   if (palm.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) {
     const XrVector3f normal = qrot(palm.pose.orientation, {0.f, -1.f, 0.f});
     const float facing = vdot(normal, vnorm(B.head - palm.pose.position));
-    hand.palmIn = hand.palmIn ? facing > 0.2f : facing > 0.45f;
+    diag.minFacing = std::min(diag.minFacing, facing);
+    diag.maxFacing = std::max(diag.maxFacing, facing);
+    hand.palmIn = !runtime && (hand.palmIn ? facing > 0.2f : facing > 0.45f);
+  } else if (runtime) {
+    hand.palmIn = false;
   }
   if (hand.palmIn && !hand.engaged && !hand.clicking)
     hand.valid = false;
@@ -3826,6 +3901,44 @@ void update_grab(Target target, bool active) {
     a.pos = (lp + rp) * 0.5f + rot_y((G.start.pos - G.mid0) * ratio, turn);
   }
   set_arena_pose(a);
+}
+
+// After update_grab, per display frame in focus (HandDiag).
+void note_hand_diag() {
+  if (!B.focused)
+    return;
+  const XrVector3f center = G.target == Target::Screen ? screen_pose().pos : arena_pose().pos;
+  for (int h = 0; h < 2; ++h) {
+    const Hand& hand = G.hands[h];
+    HandDiag& d = g_handDiag[h];
+    ++d.frames;
+    d.tracked += hand.tracked;
+    d.palmIn += hand.palmIn;
+    d.valid += hand.valid;
+    d.held += hand.valid && hand.held;
+    d.onTarget += hand.valid && (hand.hit >= 0.f || hand.inside);
+    if (hand.valid) {
+      const float c = std::clamp(vdot(hand.dir, vnorm(center - hand.origin)), -1.f, 1.f);
+      d.minAimDeg = std::min(d.minAimDeg, std::acos(c) * 57.2958f);
+    }
+  }
+}
+
+// With the stats line: each hand's counts since the last (HandDiag).
+void log_hand_diag() {
+  for (int h = 0; h < 2; ++h) {
+    HandDiag& d = g_handDiag[h];
+    if (d.frames > 0 && (d.tracked > 0 || d.valid > 0))
+      Log.info("Hand {} ({} pointer, target {}): {} frames in focus; tracked {}, joints located {}, pinch joints "
+               "valid {}, runtime aim {}, palm toward the head {}, pointer usable {}, pinch closed {}, laser on the "
+               "target {}; closest pinch {:.1f} cm, runtime pinch up to {:.2f}, palm facing {:.2f} to {:.2f}, "
+               "pointer off the target's center {:.0f} deg at best",
+               h == 0 ? "left" : "right", runtime_pointer() ? "runtime" : "joint",
+               G.target == Target::Screen ? "screen" : "arena", d.frames, d.tracked, d.located, d.jointsValid,
+               d.aimValid, d.palmIn, d.valid, d.held, d.onTarget, d.minPinch < 1e8f ? d.minPinch * 100.f : -1.f,
+               d.maxRuntimePinch, d.minFacing, d.maxFacing, d.minAimDeg < 1e8f ? d.minAimDeg : -1.f);
+    d = {};
+  }
 }
 
 // ---------------------------------------------------------------- XR thread: lasers
@@ -7552,6 +7665,7 @@ bool render_xr_frame() {
     if (hand.onPanel)
       hand.hit = hand.panelHit; // the laser ends on the panel
   }
+  note_hand_diag();
   // On the screen a laser shows while a hand points at it, pinches or
   // holds it.
   const bool onScreen = screenPointing && std::any_of(G.hands.begin(), G.hands.end(), [](const Hand& h) {
@@ -7861,6 +7975,7 @@ bool render_xr_frame() {
       log_slots("with the 3D stream stalled");
     B.releasedSinceStats = {};
     B.statsStart = now;
+    log_hand_diag();
   }
   return true;
 }
