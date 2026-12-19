@@ -20,6 +20,20 @@ constexpr aurora::Module Log{"aurora::input"};
 constexpr int32_t k_mappingsFileVersion = 4;
 constexpr int32_t k_minMappingsFileVersion = 3;
 
+// Where a gamepad's full push lands, in the game's raw stick units (+-127):
+// what a GameCube controller's gate reaches, not the game's 1.0. Dolphin's
+// emulated GameCube pad does the same (GCPadEmu.h: MAIN_STICK_GATE_RADIUS
+// 0.7937125 and C_STICK_GATE_RADIUS 0.7221375 of 127, "averaged from multiple
+// genuine GameCube controllers"). Melee clamps each stick to a circle of 80
+// itself (HSD_PadClamp, clamp_stickMax 80) and reads 1.0 there, so a GameCube
+// stick is at 1.0 well before its gate, and its thresholds sit that much
+// earlier in the push than when full is 80: the dash's 0.8 at 64% of the throw
+// (it was 80%), tap jump's 0.6625 at 53%, the rim from 80% outward in every
+// direction. Full at 80 also left right and up one unit short of the rim
+// (32767 * 80 / 32768 = 79), where UCF's 1.0 cardinals never fire.
+constexpr int k_mainStickReach = 100;
+constexpr int k_cStickReach = 92;
+
 std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsStandard{{
     {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_A},
     {SDL_GAMEPAD_BUTTON_EAST, PAD_BUTTON_B},
@@ -870,18 +884,18 @@ u32 PADRead(PADStatus* status) {
       auto yl = static_cast<Sint16>(std::max<int>(0, ylPos) - std::max<int>(0, ylNeg));
       if (controller->m_deadZones.useDeadzones) {
         if (std::abs(xl) > controller->m_deadZones.stickDeadZone) {
-          xl = std::clamp((xl * 80) / 32768, -80, 80);
+          xl = std::clamp((xl * k_mainStickReach) / 32768, -k_mainStickReach, k_mainStickReach);
         } else {
           xl = 0;
         }
         if (std::abs(yl) > controller->m_deadZones.stickDeadZone) {
-          yl = std::clamp((yl * 80) / 32768, -80, 80);
+          yl = std::clamp((yl * k_mainStickReach) / 32768, -k_mainStickReach, k_mainStickReach);
         } else {
           yl = 0;
         }
       } else {
-        xl = std::clamp((xl * 80) / 32768, -80, 80);
-        yl = std::clamp((yl * 80) / 32768, -80, 80);
+        xl = std::clamp((xl * k_mainStickReach) / 32768, -k_mainStickReach, k_mainStickReach);
+        yl = std::clamp((yl * k_mainStickReach) / 32768, -k_mainStickReach, k_mainStickReach);
       }
 
       status[i].stickX = static_cast<int8_t>(xl);
@@ -896,19 +910,19 @@ u32 PADRead(PADStatus* status) {
       auto yr = static_cast<Sint16>(std::max<int>(0, yrPos) - std::max<int>(0, yrNeg));
       if (controller->m_deadZones.useDeadzones) {
         if (std::abs(xr) > controller->m_deadZones.substickDeadZone) {
-          xr = std::clamp((xr * 72) / 32768, -72, 72);
+          xr = std::clamp((xr * k_cStickReach) / 32768, -k_cStickReach, k_cStickReach);
         } else {
           xr = 0;
         }
 
         if (std::abs(yr) > controller->m_deadZones.substickDeadZone) {
-          yr = std::clamp((yr * 72) / 32768, -72, 72);
+          yr = std::clamp((yr * k_cStickReach) / 32768, -k_cStickReach, k_cStickReach);
         } else {
           yr = 0;
         }
       } else {
-        xr = std::clamp((xr * 72) / 32768, -72, 72);
-        yr = std::clamp((yr * 72) / 32768, -72, 72);
+        xr = std::clamp((xr * k_cStickReach) / 32768, -k_cStickReach, k_cStickReach);
+        yr = std::clamp((yr * k_cStickReach) / 32768, -k_cStickReach, k_cStickReach);
       }
 
       status[i].substickX = static_cast<int8_t>(xr);
@@ -945,8 +959,8 @@ u32 PADRead(PADStatus* status) {
       // suppressed, through the usual table without it.
       if (!controller->m_isGameCube) {
         PADFightRaw raw{};
-        raw.stick[0][0] = xl / 80.f, raw.stick[0][1] = yl / 80.f;
-        raw.stick[1][0] = xr / 72.f, raw.stick[1][1] = yr / 72.f;
+        raw.stick[0][0] = xl / float(k_mainStickReach), raw.stick[0][1] = yl / float(k_mainStickReach);
+        raw.stick[1][0] = xr / float(k_cStickReach), raw.stick[1][1] = yr / float(k_cStickReach);
         raw.analog[0] = static_cast<u8>(std::min<int>(tl, 255));
         raw.analog[1] = static_cast<u8>(std::min<int>(tr, 255));
         raw.start = SDL_GetGamepadButton(controller->m_controller, SDL_GAMEPAD_BUTTON_START);
@@ -977,8 +991,8 @@ u32 PADRead(PADStatus* status) {
         if (fight || reader.suppressed != 0) {
           const u32 ext = status[i].extButton;
           aurora::pad::fight_compose(PAD_FIGHT_DEVICE_GAMEPAD, raw,
-                                     fight ? nullptr : aurora::pad::fight_standard(PAD_FIGHT_DEVICE_GAMEPAD), 80.f,
-                                     72.f, 180, status[i]);
+                                     fight ? nullptr : aurora::pad::fight_standard(PAD_FIGHT_DEVICE_GAMEPAD),
+                                     float(k_mainStickReach), float(k_cStickReach), 180, status[i]);
           status[i].extButton = ext;
         }
       }
