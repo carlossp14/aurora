@@ -1820,9 +1820,10 @@ void dump_ab(Stream& st) {
 // controllers: the game's pad is the gamepad (SDL), and the XR layer only
 // points and grabs. Each hand's aim pose and grab come from
 // XR_EXT_hand_interaction (or khr/simple_controller where a runtime reports
-// bare hands that way); XR_EXT_hand_tracking's joints, where tracked, take
-// over (locate_hands). While a fight is paused each hand shows a laser and
-// grabs the arena.
+// bare hands that way); XR_EXT_hand_tracking's joints, where tracked, add
+// the touch point and the palm's facing, or point and pinch themselves with
+// AURORA_XR_JOINT_POINTER=1 (locate_pinch). While a fight is paused each
+// hand shows a laser and grabs the arena.
 
 bool create_action(XrAction& action, const char* name, const char* localized, XrActionType type) {
   XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
@@ -1876,9 +1877,10 @@ bool create_input() {
                                                              {B.grab[1], "/user/hand/right/input/select/click"},
                                                          });
   // Bare hands as the runtime itself reads them (XR_EXT_hand_interaction):
-  // the same pointing and pinch-to-grab, for a hand the joints don't give
-  // (locate_hands prefers XR_EXT_hand_tracking's joints, which pinch, click
-  // and go Back themselves).
+  // its aim pose and pinch point and grab for a hand the joints track too
+  // (locate_pinch, unless AURORA_XR_JOINT_POINTER=1 has the joints point and
+  // pinch), the joints giving its touch point and palm; a hand the joints
+  // don't give points and pinches by these alone (locate_hands).
   bool handInteraction = false;
   if (B.hasHandInteractionExt)
     handInteraction = suggest("/interaction_profiles/ext/hand_interaction_ext",
@@ -3163,10 +3165,10 @@ void publish_views(XrTime displayTime) {
 //              the point between the touch points, and the arena follows
 //              that point as it moves; letting go of one hand carries on
 //              with the other alone
-// Controllers and hands work the same way and mix freely. A tracked hand
-// held well below the head (AURORA_XR_HAND_LOW, locate_pinch) is resting or
-// holding the gamepad, not pointing: it shows no laser, its pinch doesn't
-// count, and a hold it had lets go.
+// Controllers and hands work the same way and mix freely. A bare hand held
+// well below the head (AURORA_XR_HAND_LOW, gate_low_hand) is resting or
+// holding the gamepad, not pointing: it shows no laser and a new pinch
+// doesn't count, while a hold or click it already had carries on.
 // Starting position and scale: AURORA_XR_ARENA_POS, AURORA_XR_ARENA_SCALE.
 //
 // The virtual screen (menus) works like a Quest window, any time it shows.
@@ -3417,8 +3419,9 @@ struct Hand {
   bool held = false, wasHeld = false; // grip or pinch closed, with hysteresis
   bool jointHeld = false, runtimeHeld = false; // a tracked hand's pinch as each source reads it, each with its own
                                                // hysteresis, before the low-hand gate (`held` is after it)
-  bool low = false;                   // a tracked hand held low (resting, or on the gamepad): not pointing
-  bool stalePinch = false;            // a pinch closed while low: doesn't count until it opens
+  bool low = false;                   // a bare hand held low (resting, or on the gamepad): not pointing
+  bool stalePinch = false;            // a pinch closed while low, or when the joints found the hand again:
+                                      // doesn't count until it opens
   bool sel = false, wasSel = false;   // a controller's trigger pulled (a pinch is `held`), with hysteresis
   bool palmIn = false;                // a tracked hand's palm faces the head: not pointing
   bool inside = false;                // `touch` is in the arena's grab box (or on the screen's bar): a dot instead of a laser
@@ -3515,8 +3518,9 @@ bool joint_pinch() {
 }
 
 // How far below the head (meters, along +Y: LOCAL space is gravity aligned,
-// +Y up) a tracked hand's touch point goes before the hand counts as held
-// low: resting, or holding the gamepad, rather than pointing. It comes back
+// +Y up) a bare hand's touch point (its pinch, or without joints its aim
+// pose) goes before the hand counts as held low: resting, or holding the
+// gamepad, rather than pointing (gate_low_hand). It comes back
 // 5 cm above that. AURORA_XR_HAND_LOW, 0.45 by default (a guess, not
 // measured: tune it from the log's "held low" counts; a stage put low enough
 // to reach into must be grabbed by laser, or with it raised); 0 turns it
@@ -3540,6 +3544,41 @@ bool locate_aim(int h, XrTime time, XrPosef& pose) {
     return false;
   pose = loc.pose;
   return true;
+}
+
+// The low-hand gate, for a bare hand located this frame (`touch` set) and
+// its pinch as its sources read it (`pinched`): sets `held`, and clears
+// `valid` for a hand held low that isn't already holding. A hand held low
+// (hand_low_drop) is resting or holding the gamepad, and fingers curled
+// around a pad can read as pinching: while it is low a new pinch doesn't
+// count, and the hand shows no laser (it isn't pointing, and its laser
+// would sweep the scene, onto the arena), so it can't press. A hold or
+// click it already had (engaged, clicking, backing) carries on, laser and
+// all, as with a palm turned in: lowering a hand doesn't drop the stage or
+// end a click, until it goes 20 cm further down (to the lap, the gamepad's
+// place: fingers curling round it there would otherwise drag the stage down
+// with them), where it lets go too. A pinch closed while low (and not holding) doesn't count once
+// the hand is raised until it opens, so bringing the pad up isn't a press.
+// The sources' own readings (jointHeld, runtimeHeld) keep their hysteresis,
+// for that and for the log.
+void gate_low_hand(Hand& hand, bool pinched, HandDiag& diag) {
+  bool deep = false;
+  if (const float lowAt = hand_low_drop(); lowAt > 0.f) {
+    const float drop = B.head.y - hand.touch.y;
+    hand.low = hand.low ? drop > lowAt - 0.05f : drop > lowAt;
+    deep = drop > lowAt + 0.2f;
+  } else {
+    hand.low = false;
+  }
+  diag.low += hand.low;
+  const bool holding = !deep && (hand.engaged || hand.clicking || hand.backing);
+  if (!pinched)
+    hand.stalePinch = false;
+  else if (hand.low && !holding)
+    hand.stalePinch = true;
+  hand.held = pinched && !hand.stalePinch;
+  if (hand.low && !holding)
+    hand.valid = false;
 }
 
 // An articulated hand's pinch and laser, while hand tracking sees the hand
@@ -3598,9 +3637,12 @@ bool locate_pinch(int h, XrTime time, Hand& hand) {
       hand.touch = hand.origin;
     hand.runtimeHeld = hand.runtimeHeld ? runtimePinch > 0.35f : runtimePinch > 0.65f;
     diag.minRuntimePinch = std::min(diag.minRuntimePinch, runtimePinch);
-  } else {
+  } else if (!runtime_pointer()) {
     hand.runtimeHeld = false;
   }
+  // (With the runtime's pointer but its aim pose not found this frame, the
+  // joints' laser fills in and the runtime's pinch keeps its last reading,
+  // so a hold doesn't let go and grab again, nor a click repeat.)
   // The pinch as its sources read it: the runtime's, or either of the two
   // where the joints pinch too (then it opens once both have). The low-hand
   // gate below decides whether it counts (`held`).
@@ -3624,30 +3666,7 @@ bool locate_pinch(int h, XrTime time, Hand& hand) {
   }
   if (hand.palmIn && !hand.engaged && !hand.clicking)
     hand.valid = false;
-  // A hand held low (hand_low_drop) is resting or holding the gamepad, and
-  // a hand curled around a pad can read as pinching: its pinch doesn't count
-  // and it isn't valid, so it shows no laser (it isn't pointing, and its
-  // laser would sweep the scene, hitting the arena), can't press, and lets
-  // go of whatever it held (update_grab and update_screen drop a hold of a
-  // hand not valid and holding), even mid-drag, unlike a palm turned in. A
-  // pinch closed while low, or closed when the hand went low, doesn't count
-  // once it is raised until it opens, so bringing the pad up isn't a press.
-  // The sources' own readings (jointHeld, runtimeHeld) carry on, with their
-  // hysteresis, for that and for the log.
-  if (const float lowAt = hand_low_drop(); lowAt > 0.f) {
-    const float drop = B.head.y - hand.touch.y;
-    hand.low = hand.low ? drop > lowAt - 0.05f : drop > lowAt;
-  } else {
-    hand.low = false;
-  }
-  diag.low += hand.low;
-  if (!pinched)
-    hand.stalePinch = false;
-  else if (hand.low)
-    hand.stalePinch = true;
-  hand.held = pinched && !hand.low && !hand.stalePinch;
-  if (hand.low)
-    hand.valid = false;
+  gate_low_hand(hand, pinched, diag);
   return true;
 }
 
@@ -3681,18 +3700,32 @@ void locate_hands(XrTime time) {
         hand.touch = hand.origin;
       }
       const float grip = action_float(B.grab[h]);
-      hand.held = hand.held ? grip > 0.35f : grip > 0.65f;
       // No trigger on bare hands: with XR_EXT_hand_interaction's hands (no
-      // joints) the pinch that grabs also clicks.
+      // joints) the pinch that grabs also clicks, and it goes through the
+      // low-hand gate as a tracked hand's does, by its aim pose (`touch`).
+      // Its reading is kept as runtimeHeld, the same action locate_pinch
+      // reads, so a pinch carries over between the two.
       hand.sel = false;
       if (B.hasHandInteractionExt) {
+        hand.runtimeHeld = hand.runtimeHeld ? grip > 0.35f : grip > 0.65f;
+        if (hand.valid)
+          gate_low_hand(hand, hand.runtimeHeld, g_handDiag[h]);
+        else
+          hand.held = hand.runtimeHeld && !hand.stalePinch;
         hand.sel = hand.held;
         // Joints lost mid-pinch: the same pinch carrying on, not a new press.
         if (wasTracked && hand.wasHeld)
           hand.wasSel = hand.sel;
+      } else {
+        hand.held = hand.held ? grip > 0.35f : grip > 0.65f;
       }
     } else if (!wasTracked) {
-      hand.held = false; // put the controller down: the pinch starts open
+      // Put the controller down, or the joints found the hand again: the
+      // pinch starts open, and one already closed (the runtime's reading
+      // carries over) doesn't count until it opens, or the next frame would
+      // be a new press.
+      hand.held = false;
+      hand.stalePinch = true;
     }
     if (hand.tracked || !hand.valid)
       hand.sel = false;
