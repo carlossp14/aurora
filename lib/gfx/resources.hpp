@@ -13,14 +13,17 @@ inline constexpr bool UseTextureBuffer = true;
 // Mobile optimization: clamp GPU buffer pools to conserve memory on 2-3GB mobile devices
 // while retaining sufficient headroom for Melee draw calls.
 inline constexpr uint64_t UniformBufferSize = 25165824; // 24 MiB (ample for Melee peak 24MB, instead of 48MB)
-inline constexpr uint64_t VertexBufferSize = 4194304;   // 4 MiB
+// Extra skins (Melee's src/pc/skins.c) can have five times a stock costume's
+// vertices: hence this and the storage pool's size.
+inline constexpr uint64_t VertexBufferSize = 8388608;   // 8 MiB
 // Indices: 1 MiB overflowed on the 4-player results screen in XR (1048660
 // bytes requested).
 inline constexpr uint64_t IndexBufferSize = 4194304;    // 4 MiB
 // Storage holds the CPU-decoded vertices (AURORA_VTX_DECODE), every attribute
 // expanded to floats: 4 MiB overflowed on Pokemon Stadium's first frames in the
-// attract demo (4200356 bytes); a running 4-player Onett peaks near 2.8 MiB.
-inline constexpr uint64_t StorageBufferSize = 16777216; // 16 MiB
+// attract demo (4200356 bytes); a running 4-player Onett peaks near 2.8 MiB,
+// and a 40000-vertex skin adds up to 2 MiB each time it's drawn.
+inline constexpr uint64_t StorageBufferSize = 33554432; // 32 MiB
 inline constexpr uint64_t TextureUploadSize = 12582912; // 12 MiB
 #else
 inline constexpr uint64_t UniformBufferSize = 50331648; // 48 MiB
