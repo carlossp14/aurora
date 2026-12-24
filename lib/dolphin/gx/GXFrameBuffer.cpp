@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace {
 aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight) {
@@ -124,6 +125,7 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
   gfx::resolve_pass_into(handle.handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
                          clear_depth_value(), resolveFmt);
   ++handle.revision;
+  handle.marked = true; // by GXCopyTex, before it queued this
   g_gxState.copyTextures[dest] = handle;
   texture::invalidate_bindings();
 }
@@ -268,6 +270,10 @@ void GXSetDispCopyGamma(GXGamma gamma) {}
 void GXCopyDisp(void* dest, GXBool clear) {}
 
 void GXCopyTex(void* dest, GXBool clear) {
+  // On the game's thread: once this returns, the game may free the memory.
+  if (dest != nullptr)
+    std::memcpy(dest, aurora::gx::texture::CopyMarker.data(), aurora::gx::texture::CopyMarker.size());
+
   GX_WRITE_AURORA(GX_AURORA_LOAD_COPY_DEST);
   GX_WRITE_U64(reinterpret_cast<u64>(dest));
 

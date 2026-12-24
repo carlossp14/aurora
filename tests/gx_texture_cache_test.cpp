@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <xxhash.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -288,6 +289,27 @@ TEST_F(GxTextureCacheTest, CopyRecreationAtSameDestinationRebindsHandle) {
   resolve_sampled_textures(info);
 
   EXPECT_EQ(g_gxState.textures[0].ref, second);
+}
+
+TEST_F(GxTextureCacheTest, CopyDropsOnceItsMemoryHoldsAnotherTexture) {
+  std::array<uint8_t, 32> memory{};
+  std::copy(texture::CopyMarker.begin(), texture::CopyMarker.end(), memory.begin());
+  const auto copy = testing::make_texture_handle(8, 8, GX_TF_I4);
+  g_gxState.loadedTextures[0] = make_texture(memory.data(), 1, GX_TF_I4, 8, 8);
+  g_gxState.copyTextures[memory.data()] = {.handle = copy, .revision = 1, .marked = true};
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, copy);
+
+  // The game frees the shadow map and loads a fighter there.
+  memory.fill(0x5A);
+  g_gxState.loadedTextures[0] = make_texture(memory.data(), 2, GX_TF_CMPR, 8, 8);
+  resolve_sampled_textures(info);
+
+  EXPECT_TRUE(g_gxState.textures[0].ref);
+  EXPECT_NE(g_gxState.textures[0].ref, copy);
+  EXPECT_FALSE(g_gxState.copyTextures.contains(memory.data()));
 }
 
 TEST_F(GxTextureCacheTest, ObjectAgingKeepsContentEntry) {

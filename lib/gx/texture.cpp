@@ -979,6 +979,25 @@ void evict_copy_texture(const void* dest) noexcept {
   texture::invalidate_bindings();
 }
 
+// The EFB copy `obj` samples, if its data is one's destination. A copy whose
+// memory has been written since (its marker is gone) is dropped: `obj` is
+// something the game loaded there later.
+static const GXState::CopyTextureRef* find_copy_texture(const GXTexObj_& obj) noexcept {
+  const auto it = g_gxState.copyTextures.find(obj.data);
+  if (it == g_gxState.copyTextures.end())
+    return nullptr;
+  if (!it->second.marked || std::memcmp(obj.data, texture::CopyMarker.data(), texture::CopyMarker.size()) == 0)
+    return &it->second;
+  static uint32_t logged = 0;
+  if (logged < 200) {
+    ++logged;
+    Log.info("Copy dropped: a {}x{} texture (format {}) was loaded over its memory", obj.width(), obj.height(),
+             obj.format());
+  }
+  evict_copy_texture(obj.data);
+  return nullptr;
+}
+
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {
   ZoneScoped;
   apply_pending_invalidations();
@@ -997,8 +1016,7 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     }
 
     gfx::TextureHandle handle;
-    const auto copyIt = g_gxState.copyTextures.find(obj.data);
-    const GXState::CopyTextureRef* copyRef = copyIt != g_gxState.copyTextures.end() ? &copyIt->second : nullptr;
+    const GXState::CopyTextureRef* copyRef = find_copy_texture(obj);
     if (is_palette_format(obj.format())) {
       const auto tlutIdx = static_cast<size_t>(obj.tlut);
       if (tlutIdx < g_gxState.loadedTluts.size()) {

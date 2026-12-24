@@ -325,6 +325,7 @@ struct GXState {
   struct CopyTextureRef {
     gfx::TextureHandle handle;
     u32 revision = 0;
+    bool marked = false; // GXCopyTex left CopyMarker at the destination (texture.hpp)
 
     operator bool() const noexcept { return handle.operator bool(); }
   };

@@ -6,8 +6,10 @@
 
 #include "gx_test_common.hpp"
 #include "__gx.h"
+#include "../lib/gx/texture.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -164,7 +166,10 @@ TEST_F(GXFifoTest, FrameBufferCommandsPublishAfterTheirCompletePayload) {
   EXPECT_EQ(offscreenWidth.load(std::memory_order_relaxed), 320u);
   EXPECT_EQ(offscreenHeight.load(std::memory_order_relaxed), 180u);
 
-  GXCopyTex(reinterpret_cast<void*>(0x1234), GX_FALSE);
+  alignas(32) std::array<u8, 32> copyDest{};
+  GXCopyTex(copyDest.data(), GX_FALSE);
+  EXPECT_TRUE(std::equal(aurora::gx::texture::CopyMarker.begin(), aurora::gx::texture::CopyMarker.end(),
+                         copyDest.begin()));
   ASSERT_TRUE(wait_for(resolvePassCount, 1));
 
   GXRestoreFrameBuffer();
