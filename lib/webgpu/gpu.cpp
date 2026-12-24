@@ -805,6 +805,10 @@ static bool create_surface() {
   }
   window::SurfaceLock surfaceLock;
   release_surface_locked();
+  if (!window::attach_surface()) {
+    Log.warn("The window has no native surface yet");
+    return false;
+  }
   g_surface = create_window_surface(g_instance, window, "Surface");
   if (!g_surface) {
     Log.error("Failed to create surface");
@@ -1258,7 +1262,14 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   surfaceConfiguration.device = g_device;
   {
     window::SurfaceLock surfaceLock;
-    g_surface.Configure(&surfaceConfiguration);
+    if (window::is_surface_stale()) {
+      // Configuring a dead surface loses the device, which is fatal. The next
+      // begin_frame makes a new one; the frame buffers still get their size.
+      Log.info("Window surface was replaced, releasing the old one");
+      release_surface_locked();
+    } else {
+      g_surface.Configure(&surfaceConfiguration);
+    }
   }
   g_frameBuffer = create_render_texture(width, height, true);
   g_frameBufferResolved = create_render_texture(width, height, false);
@@ -1275,13 +1286,13 @@ bool refresh_surface(bool recreate) {
     return false;
   }
   if (!window::is_presentable()) {
-    {
-      window::SurfaceLock surfaceLock;
+    window::SurfaceLock surfaceLock;
+    if (window::is_surface_stale()) {
       release_surface_locked();
     }
     return false;
   }
-  if ((!g_surface || recreate) && !create_surface()) {
+  if ((!g_surface || recreate || window::is_surface_stale()) && !create_surface()) {
     return false;
   }
   uint32_t width = g_graphicsConfig.surfaceConfiguration.width;

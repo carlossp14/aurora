@@ -60,6 +60,16 @@ std::atomic_bool g_surfaceReady = false;
 #else
 std::atomic_bool g_surfaceReady = true;
 #endif
+#if defined(SDL_PLATFORM_ANDROID)
+// The ANativeWindow the graphics surface was made from (under SurfaceLock).
+// The Vulkan surface keeps a reference to it, so a new one can't have its
+// address. A resize keeps the window, and the surface with it.
+void* g_attachedNativeWindow = nullptr;
+
+void* native_window() noexcept {
+  return SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+}
+#endif
 bool g_lastPaused = false;
 bool g_gotFocus = false;
 
@@ -575,6 +585,23 @@ bool is_presentable() noexcept {
 void set_surface_ready(bool ready) noexcept {
   g_surfaceReady.store(ready, std::memory_order_release);
   time::internal::set_pause_reason(time::internal::PauseReason::Surface, !ready);
+}
+
+bool attach_surface() noexcept {
+#if defined(SDL_PLATFORM_ANDROID)
+  g_attachedNativeWindow = native_window();
+  return g_attachedNativeWindow != nullptr;
+#else
+  return true;
+#endif
+}
+
+bool is_surface_stale() noexcept {
+#if defined(SDL_PLATFORM_ANDROID)
+  return native_window() != g_attachedNativeWindow;
+#else
+  return false;
+#endif
 }
 
 SurfaceLock::SurfaceLock() noexcept {

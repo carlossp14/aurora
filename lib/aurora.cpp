@@ -305,13 +305,21 @@ bool begin_frame() noexcept {
 #ifdef AURORA_ENABLE_GX
   {
     if (!window::is_presentable()) {
-      webgpu::release_surface();
+      if (window::is_surface_stale()) {
+        webgpu::release_surface();
+      }
       return false;
     }
     if (window::is_paused()) {
       return false;
     }
-    if (!g_surface) {
+    // A sleep and wake replaces the native surface without this thread ever
+    // seeing the window unpresentable. A 3D fight presents nothing to the
+    // window, so no failed present would show it either.
+    if (!g_surface || window::is_surface_stale()) {
+      if (g_surface) {
+        Log.info("Window surface was replaced, making a new one");
+      }
       webgpu::refresh_surface(true);
       if (!g_surface) {
         return false;
@@ -370,6 +378,7 @@ void end_frame() noexcept {
     wgpu::Texture currentTexture;
     wgpu::TextureView currentView;
     auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
+    bool acquireTried = false;
     bool presentToXr = false;
     bool skipPresent = discard;
 #ifdef AURORA_ENABLE_OPENXR
@@ -394,8 +403,9 @@ void end_frame() noexcept {
 #endif
     if (!presentToXr && !skipPresent) {
       window::SurfaceLock surfaceLock;
-      if (window::is_presentable() && g_surface) {
+      if (window::is_presentable() && g_surface && !window::is_surface_stale()) {
         ZoneScopedN("Acquire texture");
+        acquireTried = true;
         wgpu::SurfaceTexture surfaceTexture;
         g_surface.GetCurrentTexture(&surfaceTexture);
         surfaceStatus = surfaceTexture.status;
@@ -517,9 +527,11 @@ void end_frame() noexcept {
     if (canPresent && g_surface) {
       ZoneScopedN("Present");
       wgpu::ConvertibleStatus status = wgpu::Status::Error;
+      bool presentTried = false;
       {
         window::SurfaceLock surfaceLock;
-        if (window::is_presentable()) {
+        if (window::is_presentable() && !window::is_surface_stale()) {
+          presentTried = true;
 #ifdef __EMSCRIPTEN__
           // The browser presents the canvas when control returns to its event loop.
           status = wgpu::Status::Success;
@@ -539,11 +551,11 @@ void end_frame() noexcept {
           window::push_custom_event(window::CustomEvent::RefreshSurface);
         }
         wasSuboptimal = suboptimal;
-      } else {
+      } else if (presentTried) { // else begin_frame looks at the surface
         Log.warn("Surface present failed");
         webgpu::release_surface();
       }
-    } else if (g_surface && !skipPresent) { // a skipped present acquired no texture
+    } else if (g_surface && acquireTried) { // a skipped present acquired no texture
       switch (surfaceStatus) {
       case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
         Log.warn("Surface texture acquisition timed out");

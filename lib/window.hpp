@@ -41,6 +41,19 @@ SDL_Renderer* get_sdl_renderer();
 bool is_paused() noexcept;
 bool is_presentable() noexcept;
 void set_surface_ready(bool ready) noexcept;
+// Call under a SurfaceLock, right before making a graphics surface. False when
+// the window has no native surface to make it from.
+bool attach_surface() noexcept;
+// The native surface was destroyed or replaced since attach_surface: the
+// graphics surface is dead, even if the window is presentable again. Android
+// does that around a sleep, and SDL blocks the game thread inside
+// SDL_PollEvent for all of it, so is_presentable never shows it. The answer
+// only stays true while the caller holds a SurfaceLock.
+//
+// Release a surface that is merely unpresentable only when it is stale: a
+// resize is unpresentable for a moment on the same native window, and a second
+// Vulkan surface on it before the first is deleted loses the device.
+bool is_surface_stale() noexcept;
 void set_title(const char* title);
 void set_fullscreen(bool fullscreen);
 bool get_fullscreen();
