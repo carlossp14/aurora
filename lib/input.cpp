@@ -361,9 +361,13 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
     }
 #endif
     controller.m_isGameCube = controller.m_vid == 0x057E && controller.m_pid == 0x0337;
-    if (controller.m_isGameCube ||
-        (SDL_GetGamepadType(ctrl) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && controller.m_pid == 0x2073)) {
-      controller.m_deadZones.emulateTriggers = false;
+    // The Switch Online GameCube controller, whatever type this SDL gives it.
+    controller.m_isNsoGameCube = controller.m_vid == 0x057E && controller.m_pid == 0x2073;
+    if (controller.m_isGameCube || controller.m_isNsoGameCube) {
+      controller.m_deadZones.emulateTriggers = false; // it has a click of its own
+    }
+    if (controller.m_isNsoGameCube) {
+      controller.m_deadZones.useDeadzones = false; // its own values, as on the console: the game has its dead zone
     }
     const auto props = SDL_GetGamepadProperties(ctrl);
     controller.m_hasRumble = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, true);

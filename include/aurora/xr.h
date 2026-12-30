@@ -156,6 +156,12 @@ void aurora_xr_set_calibration_image(int which, int width, int height, const uns
 void aurora_xr_set_calibration_clip(int width, int height, const unsigned char* rgba, int frames, int cols,
                                     int frameW, int frameH, float fps, int x, int y, int w, int h);
 
+/* A small sign over the game, in front of the head a little above the middle
+ * of the view, in fights and on the virtual screen, for `seconds` from when
+ * it first shows; a new one takes the place of the last. `rgba` is width x
+ * height straight-alpha RGBA8, copied. Any thread. */
+void aurora_xr_show_sign(int width, int height, const unsigned char* rgba, float seconds);
+
 /* What the step has found: every bright spot the capture has seen (as
  * lights), how many of them have rung since it started (come into the
  * camera's view, or been found), whether the room reads dark (none found,

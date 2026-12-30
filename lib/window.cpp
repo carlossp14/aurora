@@ -444,6 +444,11 @@ bool initialize() {
 #endif
   TRY(SDL_SetHint(SDL_HINT_SCREENSAVER_INHIBIT_ACTIVITY_NAME, g_config.appName), "Error setting {}: {}",
       SDL_HINT_SCREENSAVER_INHIBIT_ACTIVITY_NAME, SDL_GetError());
+#ifdef __ANDROID__
+  // Off by default; said out loud because SDL's Java side for it writes the
+  // addresses of Bluetooth devices to the log once the app may use Bluetooth.
+  SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0");
+#endif
   TRY(SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE_RUMBLE_BRAKE, "1"), "Error setting {}: {}",
       SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE_RUMBLE_BRAKE, SDL_GetError());
 

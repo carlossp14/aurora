@@ -6077,6 +6077,69 @@ void destroy_calibration() {
   g_calClip.frames = 0;
 }
 
+// ---------------------------------------------------------------- A sign over the game
+//
+// aurora_xr_show_sign: a small picture before the head for a few seconds,
+// turning after it as the calibration's card does. Guarded by g_placingMutex.
+struct Sign {
+  CalImage image;
+  float seconds = 0.f;
+  int64_t untilNs = 0; // 0: not shown yet
+};
+Sign g_sign;
+
+bool build_sign_layer(XrCompositionLayerQuad& q) {
+  constexpr float kPi = 3.14159265f;
+  constexpr float kMetersPerPixel = 0.0006f;
+  static int64_t last = 0;
+  static float yaw = 0.f;
+  static bool following = false;
+  std::lock_guard lock{g_placingMutex};
+  const int64_t now = steady_ns();
+  if (g_sign.image.gen == 0 || (g_sign.untilNs != 0 && now >= g_sign.untilNs))
+    return false;
+  if (g_sign.image.gen != g_sign.image.shownGen) {
+    if (g_sign.image.img.swapchain)
+      xrDestroySwapchain(g_sign.image.img.swapchain);
+    g_sign.image.img.swapchain = XR_NULL_HANDLE;
+    if (!upload_placing_image(g_sign.image.img))
+      Log.warn("Sign unavailable");
+    g_sign.image.shownGen = g_sign.image.gen;
+  }
+  if (!g_sign.image.img.swapchain)
+    return false;
+  if (g_sign.untilNs == 0)
+    g_sign.untilNs = now + static_cast<int64_t>(g_sign.seconds * 1e9f);
+  const float dt = static_cast<float>(now - last) * 1e-9f;
+  last = now;
+  const XrVector3f fwd = qrot(B.headOrientation, {0.f, 0.f, -1.f});
+  const float headYaw = std::atan2(-fwd.x, -fwd.z);
+  const float ahead = headYaw - yaw;
+  const float diff = ahead - 2.f * kPi * std::floor((ahead + kPi) / (2.f * kPi));
+  if (dt > 0.25f || monotonic_ns() - g_recenteredNs.load(std::memory_order_relaxed) < 500'000'000) {
+    yaw = headYaw;
+    following = false;
+  } else {
+    if (std::fabs(diff) > 20.f * kPi / 180.f)
+      following = true;
+    if (following)
+      yaw += diff * std::min(1.f, dt * 4.f);
+    if (std::fabs(diff) < 1.f * kPi / 180.f)
+      following = false;
+  }
+  const PlacingImage& img = g_sign.image.img;
+  const XrVector3f pos = B.head + rot_y({0.f, 0.34f, -1.2f}, yaw);
+  q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+  q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+  q.space = B.space;
+  q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+  q.subImage.swapchain = img.swapchain;
+  q.subImage.imageRect = {{0, 0}, {static_cast<int32_t>(img.width), static_cast<int32_t>(img.height)}};
+  q.pose = {facing(pos, B.head), pos};
+  q.size = {img.width * kMetersPerPixel, img.height * kMetersPerPixel};
+  return true;
+}
+
 // AURORA_XR_ROOM_REPLAY_PACE=n with AURORA_XR_ROOM_REPLAY: the recording's
 // first n frames go in at launch (as the menus' ambient capture), the rest
 // at its own pace (gaps cut to 200 ms) once a calibration starts, so a
@@ -7859,7 +7922,7 @@ bool render_xr_frame() {
   // The shadow, the HUD and the 3D view, the HUD on top in full VR, then the
   // placing cards and the lasers. The room itself is the display's: seen
   // through it (additive or alpha-blended), not a layer of ours.
-  std::array<const XrCompositionLayerBaseHeader*, 5 + kMaxPlacingLayers + kMaxPointerLayers> layers{};
+  std::array<const XrCompositionLayerBaseHeader*, 6 + kMaxPlacingLayers + kMaxPointerLayers> layers{};
   uint32_t layerCount = 0;
   // The blend mode follows the game's mixed reality / full VR choice
   // (aurora_xr_set_passthrough).
@@ -8022,6 +8085,9 @@ bool render_xr_frame() {
     for (uint32_t i = 0; i < pointers.count; ++i)
       layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&pointers.quads[i]);
   }
+  XrCompositionLayerQuad signQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  if (fs.shouldRender && calibrating == 0 && layerCount > 0 && build_sign_layer(signQuad))
+    layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&signQuad);
   // Within the runtime's limit (16 at least, by the spec): the shadow goes
   // first, then the topmost layers.
   if (layerCount > B.maxLayers) {
@@ -8327,6 +8393,10 @@ void teardown() {
         xrDestroySwapchain(img.swapchain);
       img.swapchain = XR_NULL_HANDLE;
     }
+    if (g_sign.image.img.swapchain)
+      xrDestroySwapchain(g_sign.image.img.swapchain);
+    g_sign.image.img.swapchain = XR_NULL_HANDLE;
+    g_sign.image.shownGen = 0;
   }
   if (B.actionSet)
     xrDestroyActionSet(B.actionSet); // destroys its actions too
@@ -11044,6 +11114,19 @@ extern "C" void aurora_xr_set_placing_image(int which, int width, int height, co
   img.width = static_cast<uint32_t>(width);
   img.height = static_cast<uint32_t>(height);
   img.rgba.assign(rgba, rgba + static_cast<size_t>(width) * height * 4);
+}
+
+extern "C" void aurora_xr_show_sign(int width, int height, const unsigned char* rgba, float seconds) {
+  using namespace aurora::xr;
+  if (width <= 0 || height <= 0 || !rgba || !(seconds > 0.f))
+    return;
+  std::lock_guard lock{g_placingMutex};
+  g_sign.image.img.width = static_cast<uint32_t>(width);
+  g_sign.image.img.height = static_cast<uint32_t>(height);
+  g_sign.image.img.rgba.assign(rgba, rgba + static_cast<size_t>(width) * height * 4);
+  ++g_sign.image.gen;
+  g_sign.seconds = seconds;
+  g_sign.untilNs = 0;
 }
 
 extern "C" void aurora_xr_set_calibrating(int mode) {

@@ -972,7 +972,10 @@ u32 PADRead(PADStatus* status) {
       // A fight (PADSetFightMapping): the native inputs through the fight
       // table; or, while something held from before it turned on or off is
       // suppressed, through the usual table without it.
-      if (!controller->m_isGameCube) {
+      // Not a GameCube controller of either kind: its buttons are the game's
+      // own, and the gamepad's table has B and X the other way round and no
+      // L and R clicks.
+      if (!controller->m_isGameCube && !controller->m_isNsoGameCube) {
         PADFightRaw raw{};
         raw.stick[0][0] = xl / float(mainReach), raw.stick[0][1] = yl / float(mainReach);
         raw.stick[1][0] = xr / float(cReach), raw.stick[1][1] = yr / float(cReach);
@@ -1952,7 +1955,7 @@ PADControllerType PADGetControllerType(const u32 port) {
   }
 
   auto type = SDL_GetGamepadType(ctrl->m_controller);
-  if (type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && ctrl->m_pid == 0x2073) {
+  if (ctrl->m_isNsoGameCube) {
     return PAD_TYPE_NSO_GAMECUBE; // as PADGetControllerTypeForIndex
   }
   return static_cast<PADControllerType>(type);
@@ -1965,7 +1968,7 @@ PADControllerType PADGetControllerTypeForIndex(const u32 index) {
   }
 
   auto type = SDL_GetGamepadType(ctrl->m_controller);
-  if (type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && ctrl->m_pid == 0x2073) {
+  if (ctrl->m_isNsoGameCube) {
     return PAD_TYPE_NSO_GAMECUBE;
   }
   return static_cast<PADControllerType>(type);

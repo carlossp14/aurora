@@ -13,7 +13,8 @@
 namespace aurora::input {
 struct GameController {
   SDL_Gamepad* m_controller = nullptr;
-  bool m_isGameCube = false;
+  bool m_isGameCube = false;    // on the USB adapter
+  bool m_isNsoGameCube = false; // Switch Online's, wireless or by cable
   Sint32 m_index = -1;
   bool m_hasRumble = false;
   PADDeadZones m_deadZones{
